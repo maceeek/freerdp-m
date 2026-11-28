@@ -1,6 +1,6 @@
 # FreeRDP-M
 
-FreeRDP-M is a fork of [FreeRDP](https://github.com/FreeRDP/FreeRDP) 3.32 that
+FreeRDP-M is a fork of [FreeRDP](https://github.com/FreeRDP/FreeRDP) 3.33 that
 encodes and decodes the AV1 codec of the graphics pipeline with the GPU:
 NVENC/NVDEC on NVIDIA GPUs and VAAPI on AMD GPUs such as the Radeon 800M of
 the Ryzen AI 300 series (and on Intel GPUs). It is used by
@@ -25,7 +25,7 @@ works as before:
 - The server only confirms `RDPGFX_CAPVERSION_FRDP_1` when the client
   advertised it *and* an AV1 encoder could be created. Otherwise it confirms a
   standard capability set and encodes H.264, also for FreeRDP-M clients.
-  Upstream FreeRDP 3.32 confirmed AV1 without an encoder, that is fixed here.
+  Upstream FreeRDP (3.33) confirms AV1 without an encoder, that is fixed here.
 - Clients that do not advertise AV1 (mstsc, upstream packages, Remmina and
   KRDC on other distributions) get H.264.
 - The H.264 code paths are not changed.
@@ -67,7 +67,7 @@ is created:
   100 ms buffer to avoid half-second bursts.
 - `/gfx:AV1` enables AV1 in the clients (it is on by default with
   `/gfx`). Upstream FreeRDP 3.32 turned it *off* with a plain `/gfx:AV1`,
-  that is fixed here.
+  upstream fixed that in 3.33.
 
 ### Decoder diagnostics
 
@@ -134,18 +134,19 @@ KRdp-M, KRDC and Remmina use it after they are restarted.
 
 ## Updating from upstream
 
-The fork is based on the release tags of FreeRDP:
+The fork follows the release tags of FreeRDP and merges them:
 
 ```sh
 git remote add upstream https://github.com/FreeRDP/FreeRDP.git
 git fetch upstream --tags
-git rebase <new tag>
+git merge <new tag>
+git push origin <new tag>  # pkgver() counts the commits since the tag
 ```
 
 The changes are in `libfreerdp/codec/av1_ffmpeg.c` (NVENC/NVDEC, VAAPI) and
 small hooks in `libfreerdp/codec/av1.c`, `include/freerdp/codec/av1.h`,
-`client/common/cmdline.c`, `channels/rdpgfx/server/rdpgfx_main.c` and
-`server/shadow/shadow_client.c`.
+`libfreerdp/gdi/gfx.c`, `channels/rdpgfx/server/rdpgfx_main.c`,
+`server/shadow/shadow_client.c` and `winpr/libwinpr/utils/wlog/ConsoleAppender.c`.
 
 ---
 
