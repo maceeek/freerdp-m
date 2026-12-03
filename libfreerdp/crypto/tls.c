@@ -45,6 +45,7 @@
 #include "../crypto/tls.h"
 #include "../crypto/x509_utils.h"
 #include "../core/tcp.h"
+#include "../core/rdp.h"
 
 #include "opensslcompat.h"
 #include "certificate.h"
@@ -109,6 +110,24 @@ static BIO_METHOD* g_BioMethods = nullptr;
 
 static INIT_ONCE secrets_file_idx_once = INIT_ONCE_STATIC_INIT;
 static int secrets_file_idx = -1;
+
+/* The trusted server's certificate, for whoever shows which server answered: a copy is kept in
+ * the remote settings (freerdp_get_remote_settings) as RdpServerCertificate. Not a gateway's. */
+WINPR_ATTR_NODISCARD
+static BOOL tls_keep_peer_certificate(rdpTls* tls, const rdpCertificate* cert)
+{
+	WINPR_ASSERT(tls);
+	if (tls->isGatewayTransport || !tls->context || !tls->context->rdp || tls->isHttpRequest)
+		return TRUE;
+	rdpSettings* remoteSettings = tls->context->rdp->remoteSettings;
+	if (!remoteSettings)
+		return TRUE;
+
+	rdpCertificate* copy = freerdp_certificate_clone(cert);
+	if (!copy)
+		return FALSE;
+	return freerdp_settings_set_pointer_len(remoteSettings, FreeRDP_RdpServerCertificate, copy, 1);
+}
 
 WINPR_ATTR_NODISCARD
 static int tls_verify_certificate(rdpTls* tls, const rdpCertificate* cert, const char* hostname,
@@ -1110,9 +1129,7 @@ TlsHandshakeResult freerdp_tls_handshake(rdpTls* tls)
 
 		if (tls->isClientMode)
 		{
-			WINPR_ASSERT(tls->port <= UINT16_MAX);
-			verify_status =
-			    tls_verify_certificate(tls, cert, tls_get_server_name(tls), (UINT16)tls->port);
+			verify_status = tls_verify_certificate(tls, cert, tls_get_server_name(tls), tls->port);
 
 			if (verify_status < 1)
 			{
@@ -1120,6 +1137,8 @@ TlsHandshakeResult freerdp_tls_handshake(rdpTls* tls)
 				freerdp_tls_send_alert(tls);
 				ret = TLS_HANDSHAKE_VERIFY_ERROR;
 			}
+			else if (!tls_keep_peer_certificate(tls, cert))
+				ret = TLS_HANDSHAKE_ERROR;
 		}
 	} while (0);
 
@@ -1400,8 +1419,9 @@ BOOL freerdp_tls_send_alert(rdpTls* tls)
 	return TRUE;
 }
 
-int freerdp_tls_write_all(rdpTls* tls, const BYTE* data, size_t length)
+int freerdp_tls_write_all(rdpTls* tls, const void* data, size_t length)
 {
+	const BYTE* bdata = data;
 	WINPR_ASSERT(tls);
 	size_t offset = 0;
 	BIO* bio = tls->bio;
@@ -1412,7 +1432,7 @@ int freerdp_tls_write_all(rdpTls* tls, const BYTE* data, size_t length)
 	while (offset < length)
 	{
 		ERR_clear_error();
-		const int status = BIO_write(bio, &data[offset], (int)(length - offset));
+		const int status = BIO_write(bio, &bdata[offset], (int)(length - offset));
 
 		if (status > 0)
 			offset += (size_t)status;
@@ -1470,6 +1490,9 @@ static BOOL is_accepted(rdpTls* tls, const rdpCertificate* cert)
 
 	FreeRDP_Settings_Keys_String keyAccepted = FreeRDP_AcceptedCert;
 	FreeRDP_Settings_Keys_UInt32 keyLength = FreeRDP_AcceptedCertLength;
+
+	if (!tls->isHttpRequest)
+		return FALSE;
 
 	if (tls->isGatewayTransport)
 	{
@@ -1591,6 +1614,9 @@ static BOOL accept_cert(rdpTls* tls, const rdpCertificate* cert)
 
 	rdpSettings* settings = tls->context->settings;
 	WINPR_ASSERT(settings);
+
+	if (tls->isHttpRequest)
+		return TRUE;
 
 	if (tls->isGatewayTransport)
 	{
@@ -1753,6 +1779,29 @@ fail:
 	return rc;
 }
 
+/* The RDP file property 'authentication level:i:0' (connect without warning if server
+ * authentication fails) only applies to non-RDG connections and must never overrule a
+ * certificate policy explicitly requested with /cert:deny, /cert:tofu or /cert:fingerprint */
+WINPR_ATTR_NODISCARD
+static BOOL tls_auth_level_skips_verification(const rdpTls* tls, const rdpSettings* settings)
+{
+	WINPR_ASSERT(tls);
+	WINPR_ASSERT(settings);
+
+	if (tls->isGatewayTransport || tls->isHttpRequest)
+		return FALSE;
+
+	if (freerdp_settings_get_uint32(settings, FreeRDP_AuthenticationLevel) != 0)
+		return FALSE;
+
+	if (freerdp_settings_get_bool(settings, FreeRDP_AutoDenyCertificate) ||
+	    freerdp_settings_get_bool(settings, FreeRDP_AutoAcceptCertificate) ||
+	    freerdp_settings_get_string(settings, FreeRDP_CertificateAcceptedFingerprints))
+		return FALSE;
+
+	return TRUE;
+}
+
 int tls_verify_certificate(rdpTls* tls, const rdpCertificate* cert, const char* hostname,
                            UINT16 port)
 {
@@ -1791,10 +1840,13 @@ int tls_verify_certificate(rdpTls* tls, const rdpCertificate* cert, const char* 
 		goto end;
 	}
 
-	if (is_accepted_fingerprint(cert, settings->CertificateAcceptedFingerprints))
+	if (!tls->isHttpRequest)
 	{
-		verification_status = 1;
-		goto end;
+		if (is_accepted_fingerprint(cert, settings->CertificateAcceptedFingerprints))
+		{
+			verification_status = 1;
+			goto end;
+		}
 	}
 
 	if (tls->isGatewayTransport || is_redirected(tls))
@@ -1802,6 +1854,9 @@ int tls_verify_certificate(rdpTls* tls, const rdpCertificate* cert, const char* 
 
 	if (tls->isGatewayTransport)
 		flags |= VERIFY_CERT_FLAG_GATEWAY;
+
+	if (tls->isHttpRequest)
+		flags |= VERIFY_CERT_FLAG_HTTP;
 
 	if (is_redirected(tls))
 		flags |= VERIFY_CERT_FLAG_REDIRECT;
@@ -1836,12 +1891,16 @@ int tls_verify_certificate(rdpTls* tls, const rdpCertificate* cert, const char* 
 		          "[DANGER] Avoid using this unless in a secure LAN (=no internet) environment");
 		verification_status = 1; /* success! */
 	}
-	else if (!tls->isGatewayTransport && (settings->AuthenticationLevel == 0))
+	else if (tls_auth_level_skips_verification(tls, settings))
+	{
+		WLog_WARN(TAG, "[DANGER] Certificate not checked, 'authentication level:i:0' in use.");
+		WLog_WARN(TAG, "[DANGER] This prevents MITM attacks from being detected!");
 		verification_status = 1; /* success! */
+	}
 	else
 	{
 		/* if user explicitly specified a certificate name, use it instead of the hostname */
-		if (!tls->isGatewayTransport && settings->CertificateName)
+		if (!tls->isGatewayTransport && !tls->isHttpRequest && settings->CertificateName)
 			hostname = settings->CertificateName;
 
 		/* attempt verification using OpenSSL and the ~/.freerdp/certs certificate store */
@@ -2160,7 +2219,7 @@ void tls_print_certificate_name_mismatch_error(const rdpCertificate* cert, const
 
 	size_t count = dnscount;
 	char** names = dnsnames;
-	const BOOL isIP = utils_is_valid_ip(hostname);
+	const BOOL isIP = freerdp_is_valid_ip(hostname);
 	if (isIP)
 	{
 		count = ipcount;

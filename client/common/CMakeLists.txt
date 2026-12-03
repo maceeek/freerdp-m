@@ -24,15 +24,20 @@ set(PUB_LIBS "")
 
 set(SRCS
     client.c
+    client_stats.c
     cmdline.c
     cmdline.h
     file.c
     client_cliprdr_file.c
     geometry.c
+    monitor.c
+    window_info_service.c
     smartcard_cli.c
     aad_helper.c
     oauth2.h
     oauth2.c
+    rail_ipc.h
+    rail_ipc.c
 )
 
 add_compile_definitions(CMAKE_EXECUTABLE_SUFFIX="${CMAKE_EXECUTABLE_SUFFIX}")

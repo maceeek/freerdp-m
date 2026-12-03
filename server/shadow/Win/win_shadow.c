@@ -17,6 +17,7 @@
  */
 
 #include <windows.h>
+#include <winuser.h>
 
 #include <winpr/crt.h>
 #include <winpr/synch.h>
@@ -30,6 +31,10 @@
 #include "win_shadow.h"
 #include "win_sas.h"
 #include "win_audio.h"
+
+#if defined(CHANNEL_CLIPRDR_SERVER)
+#include "win_shadow_cliprdr.h"
+#endif
 
 #define TAG SERVER_TAG("shadow.win")
 
@@ -102,6 +107,71 @@ static void win_shadow_send_input(const char* what, INPUT* event)
 	if (SendInput(1, event, sizeof(INPUT)) == 0)
 		WLog_WARN(TAG, "%s: SendInput refused the event (0x%08lX), it is dropped", what,
 		          GetLastError());
+}
+
+/* UIPI: a process below High integrity (a scheduled task defaults to Medium)
+ * may not send input to windows of a higher integrity level (an elevated
+ * foreground application), and SendInput does not report the refusal: it
+ * returns success and does not set the last error. The screen capture is
+ * unaffected, so such a shadow serves a perfectly fine picture while every
+ * keystroke and mouse click into an elevated window is silently dropped.
+ * Say so at startup: this turns a "keyboard and mouse dead while picture is
+ * fine" report into a log line readable in seconds.
+ * https://learn.microsoft.com/en-us/windows/win32/secauthz/how-uipi-works */
+static void win_shadow_check_input_integrity(void)
+{
+	HANDLE token = nullptr;
+	DWORD length = 0;
+
+	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+	{
+		WLog_WARN(TAG, "OpenProcessToken failed: cannot read the process integrity level (0x%08lX)",
+		          GetLastError());
+		return;
+	}
+
+	/* the integrity level RID is the last sub-authority of the mandatory
+	 * label SID (S-1-16-<rid>) */
+	if (!GetTokenInformation(token, TokenIntegrityLevel, nullptr, 0, &length) &&
+	    (GetLastError() == ERROR_INSUFFICIENT_BUFFER))
+	{
+		PTOKEN_MANDATORY_LABEL label = (PTOKEN_MANDATORY_LABEL)malloc(length);
+
+		if (!label)
+			WLog_WARN(TAG, "out of memory: cannot read the process integrity level");
+		else
+		{
+			if (GetTokenInformation(token, TokenIntegrityLevel, label, length, &length) &&
+			    label->Label.Sid)
+			{
+				const PSID sid = label->Label.Sid;
+				const DWORD rid = *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1);
+
+				if (rid < SECURITY_MANDATORY_HIGH_RID)
+					WLog_WARN(TAG,
+					          "process is NOT elevated (integrity level 0x%04lX, Medium or lower): "
+					          "injected input to elevated windows will be silently dropped by UIPI "
+					          "- run the shadow elevated (e.g. scheduled task RunLevel Highest) or "
+					          "expect \"keyboard and mouse dead while picture is fine\" reports",
+					          rid);
+				else
+					WLog_DBG(TAG,
+					         "process integrity level 0x%04lX: injected input reaches elevated "
+					         "windows",
+					         rid);
+			}
+			else
+				WLog_WARN(
+				    TAG,
+				    "GetTokenInformation(TokenIntegrityLevel) failed: cannot read the process "
+				    "integrity level (0x%08lX)",
+				    GetLastError());
+
+			free(label);
+		}
+	}
+
+	(void)CloseHandle(token);
 }
 
 /* Ctrl+Alt+Del: asks freerdp-shadow-service for the secure attention
@@ -235,8 +305,13 @@ static BOOL win_shadow_input_mouse_event(rdpShadowSubsystem* subsystem, rdpShado
 	}
 	else
 	{
-		width = (float)GetSystemMetrics(SM_CXSCREEN);
-		height = (float)GetSystemMetrics(SM_CYSCREEN);
+		/* Normalize against the captured framebuffer, not GetSystemMetrics:
+		 * this process is not marked DPI aware, so the metrics are
+		 * virtualized (scaled down) on a desktop with display scaling while
+		 * the client coordinates are physical pixels of the primary screen
+		 * the subsystem geometry describes. */
+		width = (float)((winShadowSubsystem*)subsystem)->width;
+		height = (float)((winShadowSubsystem*)subsystem)->height;
 		mi->dx = (LONG)((float)x * (65535.0f / width));
 		mi->dy = (LONG)((float)y * (65535.0f / height));
 		mi->dwFlags = MOUSEEVENTF_ABSOLUTE;
@@ -302,8 +377,10 @@ static BOOL win_shadow_input_extended_mouse_event(rdpShadowSubsystem* subsystem,
 
 		if (flags & PTR_FLAGS_MOVE)
 		{
-			width = (float)GetSystemMetrics(SM_CXSCREEN);
-			height = (float)GetSystemMetrics(SM_CYSCREEN);
+			/* same as above: the physical framebuffer, not virtualized
+			 * GetSystemMetrics values, is the coordinate domain */
+			width = (float)((winShadowSubsystem*)subsystem)->width;
+			height = (float)((winShadowSubsystem*)subsystem)->height;
 			mi->dx = (LONG)((float)x * (65535.0f / width));
 			mi->dy = (LONG)((float)y * (65535.0f / height));
 			mi->dwFlags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE;
@@ -415,6 +492,26 @@ static int win_shadow_surface_copy(winShadowSubsystem* subsystem)
 		gdi = context->gdi;
 		WINPR_ASSERT(gdi);
 
+		/* The inner framebuffer is owned by the WDS attendee client. It can be
+		 * absent before its first frame, or smaller than the surface while a
+		 * desktop resize is in flight: copying past its bounds crashes the
+		 * server inside freerdp_image_copy_no_overlap's memcpy. Clamp the copy
+		 * to what is actually there and skip the frame when nothing overlaps. */
+		if (!gdi || !gdi->primary_buffer || (gdi->width <= 0) || (gdi->height <= 0))
+		{
+			region16_clear(&(surface->invalidRegion));
+			return 0;
+		}
+		if (x + width > gdi->width)
+			width = gdi->width - x;
+		if (y + height > gdi->height)
+			height = gdi->height - y;
+		if ((width <= 0) || (height <= 0))
+		{
+			region16_clear(&(surface->invalidRegion));
+			return 1;
+		}
+
 		pDstData = gdi->primary_buffer;
 		nDstStep = gdi->width * 4;
 		DstFormat = gdi->dstFormat;
@@ -485,6 +582,9 @@ static DWORD WINAPI win_shadow_subsystem_thread(LPVOID arg)
 
 		if (WaitForSingleObject(subsystem->RdpUpdateEnterEvent, 0) == WAIT_OBJECT_0)
 		{
+			/* the shared desktop can be resized between two updates: keep the
+			 * shadow screen in step before the copy, as the DXGI variant does */
+			(void)win_shadow_check_resize(subsystem);
 			win_shadow_surface_copy(subsystem);
 			(void)ResetEvent(subsystem->RdpUpdateEnterEvent);
 			(void)SetEvent(subsystem->RdpUpdateLeaveEvent);
@@ -560,14 +660,22 @@ static DWORD WINAPI win_shadow_subsystem_thread(LPVOID arg)
 				 * desktop, and send all of it. DXGI reports changes only: on a
 				 * desktop that does not change, a new client would otherwise wait
 				 * for its first picture until something moves; a new duplication
-				 * starts with the whole desktop image. While capture is paused (a desktop
-				 * this process may not capture) a missing duplication is tried again only
-				 * every WIN_SHADOW_DXGI_DENIED_RETRY_MS, not on every pass */
+				 * starts with the whole desktop image. A missing duplication is
+				 * retried from dxgiRetryTime on, not on every pass: every
+				 * WIN_SHADOW_DXGI_DENIED_RETRY_MS while a desktop this process
+				 * may not capture is active, every WIN_SHADOW_DXGI_INIT_RETRY_MS
+				 * after a failure which does not recover by itself (no D3D11
+				 * device, no duplicatable output) */
 				const BOOL followed = win_shadow_follow_input_desktop();
-				const BOOL retry =
-				    !subsystem->dxgiOutputDuplication &&
-				    (!subsystem->dxgiDenied || (GetTickCount64() >= subsystem->dxgiRetryTime));
-				if (followed || refresh || retry)
+				const BOOL retry = !subsystem->dxgiOutputDuplication &&
+				                   (GetTickCount64() >= subsystem->dxgiRetryTime);
+				/* a desktop resize leaves the duplication behind on the old
+				 * geometry: win_shadow_check_resize has just resized the shadow
+				 * screen, so the next frame would be copied from objects of the
+				 * previous size. Duplicate the output again on the new one and
+				 * send all of it, as for a desktop switch. */
+				const BOOL resized = (dxgi_status > 0);
+				if (followed || refresh || retry || resized)
 				{
 					refresh = FALSE;
 					if (win_shadow_dxgi_restart_duplication(subsystem) > 0)
@@ -768,11 +876,55 @@ int win_shadow_check_resize(winShadowSubsystem* subsystem)
 	return 1;
 }
 
+static BOOL win_shadow_client_connect(rdpShadowSubsystem* subsystem, rdpShadowClient* client)
+{
+	WINPR_ASSERT(subsystem);
+	WINPR_ASSERT(client);
+
+#if defined(CHANNEL_CLIPRDR_SERVER)
+	/* cliprdr is a static channel: the join decision is final by the time
+	 * ClientConnect runs (shadow_client_channels_post_connect precedes it). */
+	if (WTSVirtualChannelManagerIsChannelJoined(client->vcm, CLIPRDR_SVC_CHANNEL_NAME))
+	{
+		if (win_shadow_cliprdr_init(client) < 0)
+			return FALSE;
+	}
+#endif
+	return TRUE;
+}
+
+static void win_shadow_client_disconnect(rdpShadowSubsystem* subsystem, rdpShadowClient* client)
+{
+	WINPR_ASSERT(subsystem);
+	WINPR_ASSERT(client);
+
+#if defined(CHANNEL_CLIPRDR_SERVER)
+	win_shadow_cliprdr_uninit(client);
+#endif
+}
+
 static int win_shadow_subsystem_init(rdpShadowSubsystem* arg)
 {
 	winShadowSubsystem* subsystem = (winShadowSubsystem*)arg;
 	int status;
 	MONITOR_DEF* virtualScreen;
+
+	/* This binary carries no dpiAware manifest, so on a desktop with
+	 * display scaling the process is virtualized: geometry APIs
+	 * (GetSystemMetrics, display modes, the WDS capture coordinate space)
+	 * report scaled-down values while the client and injected input speak
+	 * physical pixels. Claim per-monitor awareness so all of them agree,
+	 * falling back to system-wide awareness on older Windows. */
+#if defined(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+	if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) &&
+	    !SetProcessDPIAware())
+		WLog_WARN(TAG, "DPI awareness setup failed: 0x%08lX", GetLastError());
+#else
+	if (!SetProcessDPIAware())
+		WLog_WARN(TAG, "DPI awareness setup failed: 0x%08lX", GetLastError());
+#endif
+
+	win_shadow_check_input_integrity();
 	subsystem->base.numMonitors = win_shadow_enum_monitors(subsystem->base.monitors, 16);
 	if (subsystem->base.numMonitors > 0)
 	{
@@ -787,9 +939,21 @@ static int win_shadow_subsystem_init(rdpShadowSubsystem* arg)
 		subsystem->height = GetSystemMetrics(SM_CYSCREEN);
 	}
 #if defined(WITH_WDS_API)
+	/* The Windows Desktop Sharing API is the low performance capture path:
+	 * its throughput degrades with multiple clients and high frame rates.
+	 * Which capture backend a binary carries is decided at build time (the
+	 * alternative, DXGI desktop duplication, is WITH_SHADOW_WIN_DXGI=ON),
+	 * so a binary holding only the slow path would degrade silently: say
+	 * what was built in. */
+	WLog_WARN(TAG,
+	          "capture uses the Windows Desktop Sharing API: the low performance capture path, "
+	          "throughput drops with multiple clients or high frame rates - build with "
+	          "WITH_SHADOW_WIN_DXGI=ON for DXGI desktop duplication");
 	status = win_shadow_wds_init(subsystem);
 #elif defined(WITH_DXGI_1_2)
 	status = win_shadow_dxgi_init(subsystem);
+	if (status < 0)
+		WLog_WARN(TAG, "DXGI init failed, the capture thread retries at a low rate");
 #endif
 	virtualScreen = &(subsystem->base.virtualScreen);
 	virtualScreen->left = 0;
@@ -876,6 +1040,8 @@ static rdpShadowSubsystem* win_shadow_subsystem_new(void)
 	subsystem->base.UnicodeKeyboardEvent = win_shadow_input_unicode_keyboard_event;
 	subsystem->base.MouseEvent = win_shadow_input_mouse_event;
 	subsystem->base.ExtendedMouseEvent = win_shadow_input_extended_mouse_event;
+	subsystem->base.ClientConnect = win_shadow_client_connect;
+	subsystem->base.ClientDisconnect = win_shadow_client_disconnect;
 	return &subsystem->base;
 }
 

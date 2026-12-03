@@ -12,7 +12,7 @@
 
 pkgname=freerdp-m-git
 _name=freerdp-m
-pkgver=3.33.1.r0.g0000000
+pkgver=3.34.1.r0.g0000000
 _libver=3
 pkgrel=1
 epoch=2

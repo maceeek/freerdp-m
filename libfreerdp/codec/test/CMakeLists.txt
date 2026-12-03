@@ -12,6 +12,7 @@ set(TESTS
     TestFreeRDPCodecColor.c
     TestFreeRDPCodecZGfx.c
     TestFreeRDPCodecPlanar.c
+    TestFreeRDPCodecPlanarBuffers.c
     TestFreeRDPCodecCopy.c
     TestFreeRDPCodecYuv.c
     TestFreeRDPCodecCursor.c
@@ -19,6 +20,7 @@ set(TESTS
     TestFreeRDPCodecInterleaved.c
     TestFreeRDPCodecProgressive.c
     TestFreeRDPCodecRemoteFX.c
+    TestFreeRDPCodecAudio.c
 )
 
 if(NOT BUILD_TESTING_NO_H264)
@@ -32,7 +34,15 @@ if(WITH_GFX_AV1)
   endif()
 endif()
 
-if(WITH_OPUS AND NOT WITH_DSP_FFMPEG)
+if(WITH_GFX_AV2)
+  list(APPEND TESTS TestFreeRDPCodecAV2.c)
+endif()
+
+if(WITH_GFX_AZURE)
+  list(APPEND TESTS TestFreeRDPCodecHEVC.c)
+endif()
+
+if(WITH_OPUS AND WITH_SOXR AND NOT WITH_DSP_FFMPEG)
   list(APPEND TESTS TestFreeRDPCodecDsp.c)
 endif()
 
@@ -98,7 +108,7 @@ set_property(TARGET ${MODULE_NAME} PROPERTY FOLDER "FreeRDP/Test")
 add_executable(img2bgra img2bgra.c)
 target_link_libraries(img2bgra PRIVATE winpr)
 
-set(FUZZERS TestFuzzCodecs.c TestFuzzNSCodec.c)
+set(FUZZERS TestFuzzCodecs.c TestFuzzNSCodec.c TestFuzzClearCompress.c)
 
 include(AddFuzzerTest)
 add_fuzzer_test("${FUZZERS}" "freerdp winpr")

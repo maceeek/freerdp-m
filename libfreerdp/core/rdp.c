@@ -769,6 +769,9 @@ static BOOL rdp_security_stream_out(rdpRdp* rdp, wStream* s, size_t length, UINT
 
 				length -= size;
 
+				if (!Stream_CheckAndLogRequiredCapacityWLog(rdp->log, s, 3))
+					return FALSE;
+
 				Stream_Write_UINT16(s, 0x10); /* length */
 				Stream_Write_UINT8(s, 0x1);   /* TSFIPS_VERSION 1*/
 				/* handle padding */
@@ -777,7 +780,9 @@ static BOOL rdp_security_stream_out(rdpRdp* rdp, wStream* s, size_t length, UINT
 				if (*pad == 8)
 					*pad = 0;
 
-				if (!Stream_CheckAndLogRequiredCapacityWLog(rdp->log, s, length + *pad))
+				const size_t offset =
+				    WINPR_ASSERTING_INT_CAST(size_t, (data - Stream_PointerAs(s, BYTE)));
+				if (!Stream_CheckAndLogRequiredCapacityWLog(rdp->log, s, length + *pad + offset))
 					return FALSE;
 
 				if (*pad)
@@ -1941,7 +1946,14 @@ static state_run_t rdp_handle_sc_flags(rdpRdp* rdp, wStream* s, UINT32 flag,
 			if (!rdp_client_transition_to_state(rdp, nextState))
 				status = STATE_RUN_FAILED;
 			else
+			{
+				WINPR_ASSERT(rdp->context);
+
+				freerdp* instance = rdp->context->instance;
+				WINPR_ASSERT(instance);
+				instance->CurrentReconnectCount = 0;
 				status = STATE_RUN_SUCCESS;
+			}
 		}
 		else
 		{
@@ -2392,6 +2404,13 @@ int rdp_check_fds(rdpRdp* rdp)
 	return status;
 }
 
+const rdpSettings* freerdp_get_remote_settings(const rdpContext* context)
+{
+	if (!context || !context->rdp)
+		return nullptr;
+	return context->rdp->remoteSettings;
+}
+
 BOOL freerdp_get_stats(const rdpRdp* rdp, UINT64* inBytes, UINT64* outBytes, UINT64* inPackets,
                        UINT64* outPackets)
 {
@@ -2590,6 +2609,11 @@ static void rdp_reset_free(rdpRdp* rdp)
 	winpr_Cipher_Free(rdp->fips_decrypt);
 	rdp->fips_encrypt = nullptr;
 	rdp->fips_decrypt = nullptr;
+
+	rdp->do_crypt = FALSE;
+	rdp->do_crypt_license = FALSE;
+	rdp->do_secure_checksum = FALSE;
+
 	security_unlock(rdp);
 
 	aad_free(rdp->aad);
@@ -2900,11 +2924,12 @@ BOOL rdp_reset_runtime_settings(rdpRdp* rdp)
 {
 	WINPR_ASSERT(rdp);
 	WINPR_ASSERT(rdp->context);
+	WINPR_ASSERT(rdp->settings);
 
-	freerdp_settings_free(rdp->settings);
-	rdp->context->settings = rdp->settings = freerdp_settings_clone(rdp->originalSettings);
-
-	if (!rdp->settings)
+	/* rdpContext::settings is public and may be in use by other threads of the application
+	 * (e.g. the UI) at any time. Restore the original values in place instead of freeing and
+	 * replacing the object, so the pointer never dangles. */
+	if (!freerdp_settings_copy(rdp->settings, rdp->originalSettings))
 		return FALSE;
 	return rdp_reset_remote_settings(rdp);
 }
@@ -2973,11 +2998,12 @@ static BOOL option_is_experimental(WINPR_ATTR_UNUSED wLog* log, WINPR_ATTR_UNUSE
                                    const char* tok)
 {
 	const char* experimental[] = { STR(WITH_DSP_EXPERIMENTAL), STR(WITH_FFMPEG_HWACCEL),
-		                           STR(WITH_GFX_AV1),          STR(WITH_GFX_AZURE),
-		                           STR(WITH_MEDIACODEC),       STR(WITH_CLIENT_SDL2),
-		                           STR(WITH_OPENCL),           STR(WITH_LIBRESSL),
-		                           STR(WITH_MBEDTLS),          STR(WITH_MEDIA_FOUNDATION),
-		                           STR(WITH_KRB5_HEIMDAL),     STR(WITH_RDPEUDP) };
+		                           STR(WITH_GFX_AV1),          STR(WITH_GFX_AV2),
+		                           STR(WITH_GFX_AZURE),        STR(WITH_MEDIACODEC),
+		                           STR(WITH_CLIENT_SDL2),      STR(WITH_OPENCL),
+		                           STR(WITH_LIBRESSL),         STR(WITH_MBEDTLS),
+		                           STR(WITH_MEDIA_FOUNDATION), STR(WITH_KRB5_HEIMDAL),
+		                           STR(WITH_RDPEUDP) };
 	for (size_t x = 0; x < ARRAYSIZE(experimental); x++)
 	{
 		const char* opt = experimental[x];
