@@ -47,6 +47,13 @@
 
 #define RESPONSE_SIZE_LIMIT (64ULL * 1024ULL * 1024ULL)
 
+/* The peer chooses the names of cookies and authentication schemes and how many of them it sends.
+ * The containers they are kept in (a linked list, hash tables with an unkeyed hash) are only fast
+ * while they are small, so limit the number of entries. Browsers keep less than 200 cookies per
+ * domain, a gateway sends a handful. */
+#define COOKIE_COUNT_LIMIT 256
+#define AUTHENTICATE_COUNT_LIMIT 32
+
 #define WEBSOCKET_MAGIC_GUID "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 struct s_http_context
@@ -309,7 +316,7 @@ BOOL http_context_set_rdg_connection_id(HttpContext* context)
 
 	char buffer[64] = WINPR_C_ARRAY_INIT;
 	return http_context_set_header(context, "RDG-Connection-Id", "{%s}",
-	                               guid2str(&RdgConnectionId, buffer, sizeof(buffer)));
+	                               freerdp_guid2str(&RdgConnectionId, buffer, sizeof(buffer)));
 }
 
 BOOL http_context_set_rdg_correlation_id(HttpContext* context, const GUID* RdgCorrelationId)
@@ -319,7 +326,7 @@ BOOL http_context_set_rdg_correlation_id(HttpContext* context, const GUID* RdgCo
 
 	char buffer[64] = WINPR_C_ARRAY_INIT;
 	return http_context_set_header(context, "RDG-Correlation-Id", "{%s}",
-	                               guid2str(RdgCorrelationId, buffer, sizeof(buffer)));
+	                               freerdp_guid2str(RdgCorrelationId, buffer, sizeof(buffer)));
 }
 
 BOOL http_context_enable_websocket_upgrade(HttpContext* context, BOOL enable)
@@ -366,6 +373,12 @@ BOOL http_context_set_cookie(HttpContext* context, const char* CookieName, const
 	}
 	else
 	{
+		if (ListDictionary_Count(context->cookies) >= COOKIE_COUNT_LIMIT)
+		{
+			WLog_WARN(TAG, "Too many cookies (limit %d), ignoring '%s'", COOKIE_COUNT_LIMIT,
+			          CookieName);
+			return FALSE;
+		}
 		if (!ListDictionary_Add(context->cookies, CookieName, CookieValue))
 			return FALSE;
 	}
@@ -712,6 +725,19 @@ fail:
 	return rc;
 }
 
+static BOOL http_response_table_insert(wHashTable* table, const char* key, const char* value,
+                                       size_t limit, const char* what)
+{
+	WINPR_ASSERT(table);
+
+	if ((HashTable_Count(table) >= limit) && !HashTable_Contains(table, key))
+	{
+		WLog_ERR(TAG, "Too many %s headers (limit %" PRIuz ")! Aborting!", what, limit);
+		return FALSE;
+	}
+	return HashTable_Insert(table, key, value);
+}
+
 static BOOL http_response_parse_header_field(HttpResponse* response, const char* name,
                                              const char* value)
 {
@@ -787,7 +813,8 @@ static BOOL http_response_parse_header_field(HttpResponse* response, const char*
 			authValue = separator + 1;
 		}
 
-		return HashTable_Insert(response->Authenticates, authScheme, authValue);
+		return http_response_table_insert(response->Authenticates, authScheme, authValue,
+		                                  AUTHENTICATE_COUNT_LIMIT, "WWW-Authenticate");
 	}
 
 	if (_stricmp(name, "Set-Cookie") == 0)
@@ -825,7 +852,8 @@ static BOOL http_response_parse_header_field(HttpResponse* response, const char*
 			}
 			*p = '\0';
 		}
-		return HashTable_Insert(response->SetCookie, CookieName, CookieValue);
+		return http_response_table_insert(response->SetCookie, CookieName, CookieValue,
+		                                  COOKIE_COUNT_LIMIT, "Set-Cookie");
 	}
 
 	/* Ignore unknown lines */
@@ -1211,7 +1239,7 @@ out_error:
 }
 
 static BOOL http_response_recv_body(rdpTls* tls, HttpResponse* response, BOOL readContentLength,
-                                    size_t payloadOffset, size_t bodyLength)
+                                    size_t bodyLength)
 {
 	BOOL rc = FALSE;
 
@@ -1253,8 +1281,6 @@ static BOOL http_response_recv_body(rdpTls* tls, HttpResponse* response, BOOL re
 			}
 		} while (ctx.state != ChunkStateEnd);
 		response->BodyLength = WINPR_ASSERTING_INT_CAST(uint32_t, full_len);
-		if (response->BodyLength > 0)
-			response->BodyContent = &(Stream_BufferAs(response->data, char))[payloadOffset];
 	}
 	else
 	{
@@ -1302,9 +1328,6 @@ static BOOL http_response_recv_body(rdpTls* tls, HttpResponse* response, BOOL re
 		if (!Stream_EnsureRemainingCapacity(response->data, sizeof(UINT16)))
 			goto out_error;
 		Stream_Write_UINT16(response->data, 0);
-
-		if (response->BodyLength > 0)
-			response->BodyContent = &(Stream_BufferAs(response->data, char))[payloadOffset];
 	}
 
 	rc = TRUE;
@@ -1421,8 +1444,7 @@ HttpResponse* http_response_recv(rdpTls* tls, BOOL readContentLength)
 		}
 
 		/* Fetch remaining body! */
-		if (!http_response_recv_body(tls, response, readContentLength,
-		                             WINPR_ASSERTING_INT_CAST(size_t, payloadOffset), bodyLength))
+		if (!http_response_recv_body(tls, response, readContentLength, bodyLength))
 			goto out_error;
 	}
 	Stream_SealLength(response->data);
@@ -1431,6 +1453,11 @@ HttpResponse* http_response_recv(rdpTls* tls, BOOL readContentLength)
 	if (!Stream_EnsureRemainingCapacity(response->data, 2))
 		goto out_error;
 	Stream_Write_UINT16(response->data, 0);
+
+	/* The stream buffer may have been reallocated by any of the writes above,
+	 * so only take the pointer to the body now that no more writes follow. */
+	if (response->BodyLength > 0)
+		response->BodyContent = &(Stream_BufferAs(response->data, char))[payloadOffset];
 
 	return response;
 out_error:

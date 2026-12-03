@@ -25,6 +25,10 @@
 
 #define RESPONSE_SIZE_LIMIT (64ULL * 1024ULL * 1024ULL)
 
+/* Number of payload reads without data for the caller (empty, control or unknown frames)
+ * after which a websocket_context_read call hands control back. */
+#define EMPTY_READ_LIMIT 1024
+
 struct s_websocket_context
 {
 	size_t payloadLength;
@@ -279,6 +283,7 @@ static int websocket_read_wstream(BIO* bio, websocket_context* encodingContext)
 	if (!Stream_SafeSeek(s, (size_t)status))
 		return -1;
 
+	Stream_SealLength(s);
 	return status;
 }
 
@@ -388,6 +393,7 @@ int websocket_context_read(websocket_context* encodingContext, BIO* bio, BYTE* p
 {
 	int status = 0;
 	size_t effectiveDataLen = 0;
+	size_t emptyReads = 0;
 
 	WINPR_ASSERT(bio);
 	WINPR_ASSERT(pBuffer);
@@ -465,6 +471,8 @@ int websocket_context_read(websocket_context* encodingContext, BIO* bio, BYTE* p
 				{
 					WLog_ERR(TAG, "received excessive payload size %" PRIuz ", aborting",
 					         encodingContext->payloadLength);
+					/* fatal, callers must not take a stale retry flag for a blocked read */
+					BIO_clear_flags(bio, BIO_FLAGS_SHOULD_RETRY);
 					return -1;
 				}
 				encodingContext->state =
@@ -475,6 +483,8 @@ int websocket_context_read(websocket_context* encodingContext, BIO* bio, BYTE* p
 			{
 				WLog_WARN(
 				    TAG, "Websocket Server sends data with masking key. This is against RFC 6455.");
+				/* fatal, callers must not take a stale retry flag for a blocked read */
+				BIO_clear_flags(bio, BIO_FLAGS_SHOULD_RETRY);
 				return -1;
 			}
 			case WebSocketStatePayload:
@@ -490,6 +500,22 @@ int websocket_context_read(websocket_context* encodingContext, BIO* bio, BYTE* p
 					return WINPR_ASSERTING_INT_CAST(int, effectiveDataLen);
 				pBuffer += status;
 				size -= WINPR_ASSERTING_INT_CAST(size_t, status);
+
+				/* The peer decides how many frames without data for the caller it sends.
+				 * Do not stay here for all of them: report a read that must be retried, so
+				 * the caller gets to check for abort and to its other event sources.
+				 * Only do so while the transport below is readable and wakes the caller
+				 * again, frames the TLS layer has already buffered would not. (A timeout
+				 * of 0 is not a poll for every transport.) */
+				if ((status == 0) && ((++emptyReads % EMPTY_READ_LIMIT) == 0) &&
+				    (BIO_wait_read(bio, 1) > 0))
+				{
+					if (effectiveDataLen > 0)
+						return WINPR_ASSERTING_INT_CAST(int, effectiveDataLen);
+
+					BIO_set_retry_read(bio);
+					return -1;
+				}
 			}
 			break;
 			default:

@@ -71,6 +71,7 @@ struct rdpsnd_plugin
 	BYTE cBlockNo;
 	UINT16 wQualityMode;
 	UINT16 wCurrentFormatNo;
+	BOOL FormatUpdateSinceOpened;
 
 	AUDIO_FORMAT* ServerFormats;
 	UINT16 NumberOfServerFormats;
@@ -177,6 +178,7 @@ static void rdpsnd_select_supported_audio_formats(rdpsndPlugin* rdpsnd)
 	rdpsnd->NumberOfClientFormats = 0;
 	rdpsnd->ClientFormats = nullptr;
 
+	rdpsnd->FormatUpdateSinceOpened = TRUE;
 	if (!rdpsnd->NumberOfServerFormats)
 		return;
 
@@ -185,6 +187,7 @@ static void rdpsnd_select_supported_audio_formats(rdpsndPlugin* rdpsnd)
 	if (!rdpsnd->ClientFormats || !rdpsnd->device)
 		return;
 
+	size_t compatible = 0;
 	for (UINT16 index = 0; index < rdpsnd->NumberOfServerFormats; index++)
 	{
 		const AUDIO_FORMAT* serverFormat = &rdpsnd->ServerFormats[index];
@@ -192,6 +195,7 @@ static void rdpsnd_select_supported_audio_formats(rdpsndPlugin* rdpsnd)
 		if (!audio_format_compatible(rdpsnd->fixed_format, serverFormat))
 			continue;
 
+		compatible++;
 		WINPR_ASSERT(rdpsnd->device->FormatSupported);
 		if (freerdp_dsp_supports_format(serverFormat, FALSE) ||
 		    rdpsnd->device->FormatSupported(rdpsnd->device, serverFormat))
@@ -199,6 +203,17 @@ static void rdpsnd_select_supported_audio_formats(rdpsndPlugin* rdpsnd)
 			AUDIO_FORMAT* clientFormat = &rdpsnd->ClientFormats[rdpsnd->NumberOfClientFormats++];
 			audio_format_copy(serverFormat, clientFormat);
 		}
+	}
+
+	if (compatible == 0)
+	{
+		WLog_Print(rdpsnd->log, WLOG_WARN,
+		           "%s server offers no format matching /sound format:%s (%" PRIu16
+		           "),rate:%" PRIu32 ",channel:%" PRIu16 ", audio output disabled",
+		           rdpsnd_is_dyn_str(rdpsnd->dynamic),
+		           audio_format_get_tag_string(rdpsnd->fixed_format->wFormatTag),
+		           rdpsnd->fixed_format->wFormatTag, rdpsnd->fixed_format->nSamplesPerSec,
+		           rdpsnd->fixed_format->nChannels);
 	}
 }
 
@@ -421,7 +436,8 @@ static BOOL rdpsnd_ensure_device_is_open(rdpsndPlugin* rdpsnd, UINT16 wFormatNo,
 		return FALSE;
 	WINPR_ASSERT(format);
 
-	if (!rdpsnd->isOpen || (wFormatNo != rdpsnd->wCurrentFormatNo))
+	if (!rdpsnd->isOpen || (wFormatNo != rdpsnd->wCurrentFormatNo) ||
+	    rdpsnd->FormatUpdateSinceOpened)
 	{
 		BOOL rc = 0;
 		BOOL supported = 0;
@@ -459,6 +475,7 @@ static BOOL rdpsnd_ensure_device_is_open(rdpsndPlugin* rdpsnd, UINT16 wFormatNo,
 
 		rdpsnd->isOpen = TRUE;
 		rdpsnd->wCurrentFormatNo = wFormatNo;
+		rdpsnd->FormatUpdateSinceOpened = FALSE;
 		rdpsnd->startPlayTime = 0;
 		rdpsnd->totalPlaySize = 0;
 	}
@@ -1156,6 +1173,9 @@ static UINT rdpsnd_process_connect(rdpsndPlugin* rdpsnd)
 #endif
 #if defined(__EMSCRIPTEN__)
 		{ "emscripten", "" },
+#endif
+#if defined(WITH_SDL_AUDIO)
+		{ "sdl", "" },
 #endif
 		{ "fake", "" }
 	};

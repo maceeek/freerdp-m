@@ -264,6 +264,12 @@ static BOOL freerdp_dsp_resample(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 	}
 
 #if defined(WITH_SOXR)
+	if (srcFormat->wBitsPerSample != 16)
+	{
+		WLog_ERR(TAG, "requires 16 bit samples for input, got %" PRIu16, srcFormat->wBitsPerSample);
+		return FALSE;
+	}
+
 	const size_t srcBytesPerFrame = (srcFormat->wBitsPerSample > 8) ? 2 : 1;
 	const size_t dstBytesPerFrame = (context->common.format.wBitsPerSample > 8) ? 2 : 1;
 	const size_t srcChannels = srcFormat->nChannels;
@@ -272,9 +278,9 @@ static BOOL freerdp_dsp_resample(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 	const size_t sframes = size / sbytes;
 	const size_t rbytes = dstBytesPerFrame * dstChannels;
 	/* Integer rounding correct division */
-	const size_t rframes =
-	    (sframes * context->common.format.nSamplesPerSec + (srcFormat->nSamplesPerSec + 1) / 2) /
-	    srcFormat->nSamplesPerSec;
+	const size_t rframes = (sframes * context->common.format.nSamplesPerSec +
+	                        (context->common.format.nSamplesPerSec + 1) / 2) /
+	                       context->common.format.nSamplesPerSec;
 	const size_t rsize = rframes * rbytes;
 
 	if (!Stream_EnsureCapacity(context->common.resample, rsize))
@@ -491,6 +497,8 @@ static BOOL freerdp_dsp_decode_ima_adpcm(FREERDP_DSP_CONTEXT* WINPR_RESTRICT con
 }
 
 #if defined(WITH_GSM)
+#define GSM_FRAME_SAMPLES 160
+
 static BOOL freerdp_dsp_decode_gsm610(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
                                       const BYTE* WINPR_RESTRICT src, size_t size,
                                       wStream* WINPR_RESTRICT out)
@@ -500,14 +508,15 @@ static BOOL freerdp_dsp_decode_gsm610(FREERDP_DSP_CONTEXT* WINPR_RESTRICT contex
 	while (offset < size)
 	{
 		/* gsm_decode(GSM_OPT_WAV49) requires alternating fixed 33/32 bytes as input.
+		 * It keeps track of that across calls, a previous call might have ended with 33 bytes.
 		 * abort if the data supplied was inconsistent.
 		 */
-		const BOOL large = (offset % 65) == 0;
+		const BOOL large = gsm_option(context->gsm, GSM_OPT_FRAME_INDEX, nullptr) == 0;
 		const size_t toadd = large ? 33 : 32;
 		if (size - offset < toadd)
 			return FALSE;
 
-		gsm_signal gsmBlockBuffer[160] = WINPR_C_ARRAY_INIT;
+		gsm_signal gsmBlockBuffer[GSM_FRAME_SAMPLES] = WINPR_C_ARRAY_INIT;
 		const int rc =
 		    gsm_decode(context->gsm,
 		               WINPR_CAST_CONST_PTR_AWAY(/* API does not modify */ &src[offset], gsm_byte*),
@@ -527,32 +536,44 @@ static BOOL freerdp_dsp_decode_gsm610(FREERDP_DSP_CONTEXT* WINPR_RESTRICT contex
 	return TRUE;
 }
 
+/*
+ * gsm_encode() always reads GSM_FRAME_SAMPLES samples, but callers hand over what their capture
+ * device delivered. With GSM_OPT_WAV49 two frames of 32 and 33 bytes form one block (nBlockAlign)
+ * and every packet starts with a new block. Collect the samples, only encode whole blocks and keep
+ * the rest for the next call. Nothing is written until enough samples arrived.
+ */
 static BOOL freerdp_dsp_encode_gsm610(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
                                       const BYTE* WINPR_RESTRICT src, size_t size,
                                       wStream* WINPR_RESTRICT out)
 {
-	size_t offset = 0;
+	wStream* input = context->common.buffer;
+	const size_t blockSize = 2 * GSM_FRAME_SAMPLES * sizeof(gsm_signal);
+	const size_t blockBytes = 32 + 33;
 
-	while (offset < size)
+	if (!Stream_EnsureRemainingCapacity(input, size))
+		return FALSE;
+	Stream_Write(input, src, size);
+
+	const size_t blocks = Stream_GetPosition(input) / blockSize;
+	if (!Stream_EnsureRemainingCapacity(out, blocks * blockBytes))
+		return FALSE;
+
+	gsm_signal* signal = Stream_BufferAs(input, gsm_signal);
+	for (size_t x = 0; x < blocks; x++)
 	{
-		const gsm_signal* signal = WINPR_PACKED_ALIGN_CAST(const gsm_signal*, &src[offset]);
+		gsm_encode(context->gsm, signal, Stream_Pointer(out));
+		Stream_Seek(out, 32);
+		signal += GSM_FRAME_SAMPLES;
 
-		if (!Stream_EnsureRemainingCapacity(out, sizeof(gsm_frame)))
-			return FALSE;
-
-		gsm_encode(context->gsm,
-		           WINPR_CAST_CONST_PTR_AWAY(/* API does not modify */ signal, gsm_signal*),
-		           Stream_Pointer(out));
-
-		if ((offset % 65) == 0)
-			Stream_Seek(out, 33);
-		else
-			Stream_Seek(out, 32);
-
-		offset += 160;
+		gsm_encode(context->gsm, signal, Stream_Pointer(out));
+		Stream_Seek(out, 33);
+		signal += GSM_FRAME_SAMPLES;
 	}
 
-	return TRUE;
+	const size_t used = blocks * blockSize;
+	const size_t left = Stream_GetPosition(input) - used;
+	memmove(Stream_Buffer(input), Stream_Buffer(input) + used, left);
+	return Stream_SetPosition(input, left);
 }
 #endif
 
@@ -564,9 +585,13 @@ static BOOL valid_mp3_format(const FREERDP_DSP_CONTEXT* WINPR_RESTRICT context)
 		return FALSE;
 	if (context->common.format.nChannels < 1)
 		return FALSE;
+	if (context->common.format.nChannels > 128) // Arbitrary upper bound, way out of anything in use
+		return FALSE;
 	if (context->common.format.wBitsPerSample == 0)
 		return FALSE;
 	if (context->common.format.nSamplesPerSec == 0)
+		return FALSE;
+	if (context->common.format.nSamplesPerSec > SIZE_MAX / 4ull / context->common.format.nChannels)
 		return FALSE;
 	return TRUE;
 }
@@ -575,24 +600,44 @@ static BOOL freerdp_dsp_decode_mp3(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
                                    const BYTE* WINPR_RESTRICT src, size_t size,
                                    wStream* WINPR_RESTRICT out)
 {
+	/* constant from lame source. This is the definition used in hip_decode1_headersB as output
+	 * buffer length.
+	 */
+	const size_t OUTSIZE_CLIPPED = (4096 * sizeof(short));
+
 	if (!context || !src || !out)
 		return FALSE;
 	if (!valid_mp3_format(context))
 		return FALSE;
-	const size_t buffer_size =
-	    2ull * context->common.format.nChannels * context->common.format.nSamplesPerSec;
+
+	const size_t buffer_size = MAX(OUTSIZE_CLIPPED, 2ull * context->common.format.nChannels *
+	                                                    context->common.format.nSamplesPerSec);
 
 	if (!Stream_EnsureCapacity(context->common.buffer, 2ull * buffer_size))
 		return FALSE;
 
+	mp3data_struct header = WINPR_C_ARRAY_INIT;
 	short* pcm_l = Stream_BufferAs(context->common.buffer, short);
 	short* pcm_r = Stream_BufferAs(context->common.buffer, short) + (buffer_size / sizeof(short));
-	const int rc = hip_decode(
+	int rc = hip_decode1_headers(
 	    context->hip,
 	    WINPR_CAST_CONST_PTR_AWAY(/* API is not modifying content */ src, unsigned char*), size,
-	    pcm_l, pcm_r);
+	    pcm_l, pcm_r, &header);
 
-	if (rc <= 0)
+	if ((rc <= 0) || (header.header_parsed != 1) || (header.samplerate <= 0) ||
+	    (header.framesize <= 0))
+		return FALSE;
+
+	if ((size_t)header.samplerate != context->common.format.nSamplesPerSec)
+		return FALSE;
+
+	if (context->common.format.nChannels != 2)
+		return FALSE;
+
+	if (header.stereo != context->common.format.nChannels)
+		return FALSE;
+
+	if ((size_t)header.framesize > buffer_size / sizeof(short))
 		return FALSE;
 
 	if (!Stream_EnsureRemainingCapacity(out, (size_t)rc * context->common.format.nChannels * 2ull))
@@ -603,6 +648,20 @@ static BOOL freerdp_dsp_decode_mp3(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 		Stream_Write_UINT16(out, (UINT16)pcm_l[x]);
 		Stream_Write_UINT16(out, (UINT16)pcm_r[x]);
 	}
+
+	do
+	{
+		rc = hip_decode1(context->hip, nullptr, 0, pcm_l, pcm_r);
+		if (!Stream_EnsureRemainingCapacity(out,
+		                                    (size_t)rc * context->common.format.nChannels * 2ull))
+			return FALSE;
+
+		for (int x = 0; x < rc; x++)
+		{
+			Stream_Write_UINT16(out, (UINT16)pcm_l[x]);
+			Stream_Write_UINT16(out, (UINT16)pcm_r[x]);
+		}
+	} while (rc > 0);
 
 	return TRUE;
 }
@@ -653,6 +712,13 @@ static BOOL freerdp_dsp_encode_faac(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 	if (!context || !src || !out)
 		return FALSE;
 
+	if (context->common.format.wBitsPerSample != 16)
+	{
+		WLog_ERR(TAG, "Encoder requires wBitsPerSample == 16");
+		return FALSE;
+	}
+
+	/* The encoder is configured with FAAC_INPUT_16BIT */
 	const unsigned int bpp = context->common.format.wBitsPerSample / 8;
 	const size_t nrSamples = size / bpp;
 
@@ -808,6 +874,12 @@ static BOOL freerdp_dsp_decode_faad(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 
 		if (samplerate != context->common.format.nSamplesPerSec)
 			return FALSE;
+
+		if (context->common.format.wBitsPerSample != 16)
+		{
+			WLog_ERR(TAG, "Encoder requires wBitsPerSample == 16");
+			return FALSE;
+		}
 
 		context->faadSetup = TRUE;
 	}
@@ -996,7 +1068,10 @@ static BOOL freerdp_dsp_encode_ima_adpcm(FREERDP_DSP_CONTEXT* WINPR_RESTRICT con
 
 		if (Stream_GetPosition(context->common.buffer) >= context->adpcm.ima.packet_size)
 		{
-			BYTE* bsrc = Stream_Buffer(context->common.buffer);
+			if (!Stream_EnsureRemainingCapacity(context->common.buffer,
+			                                    context->adpcm.ima.packet_size))
+				return FALSE;
+			const BYTE* bsrc = Stream_Buffer(context->common.buffer);
 			Stream_Write(out, bsrc, context->adpcm.ima.packet_size);
 			Stream_ResetPosition(context->common.buffer);
 		}
@@ -1017,6 +1092,16 @@ static const INT32 ms_adpcm_adaptation_table[] = { 230, 230, 230, 230, 307, 409,
 static const INT32 ms_adpcm_coeffs1[7] = { 256, 512, 0, 192, 240, 460, 392 };
 
 static const INT32 ms_adpcm_coeffs2[7] = { 0, -256, 0, 64, 0, -208, -232 };
+
+static inline INT32 saturated_multiply(INT32 a, INT32 b)
+{
+	WINPR_ASSERT(b > 0);
+	if (a > INT32_MAX / b)
+		return INT32_MAX;
+	if (a < INT32_MIN / b)
+		return INT32_MIN;
+	return a * b;
+}
 
 static inline INT16 freerdp_dsp_decode_ms_adpcm_sample(ADPCM* WINPR_RESTRICT adpcm, BYTE sample,
                                                        size_t channel)
@@ -1051,7 +1136,7 @@ static inline INT16 freerdp_dsp_decode_ms_adpcm_sample(ADPCM* WINPR_RESTRICT adp
 	if (sample < ARRAYSIZE(ms_adpcm_adaptation_table))
 		tableval = ms_adpcm_adaptation_table[sample];
 
-	adpcm->ms.delta[channel] = adpcm->ms.delta[channel] * tableval / 256;
+	adpcm->ms.delta[channel] = saturated_multiply(adpcm->ms.delta[channel], tableval) / 256;
 
 	if (adpcm->ms.delta[channel] < 16)
 		adpcm->ms.delta[channel] = 16;
@@ -1580,6 +1665,10 @@ BOOL freerdp_dsp_decode(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 
 BOOL freerdp_dsp_supports_format(const AUDIO_FORMAT* WINPR_RESTRICT format, BOOL encode)
 {
+	WINPR_ASSERT(format);
+	if (!audio_format_is_valid(format))
+		return FALSE;
+
 #if defined(WITH_MEDIACODEC)
 	if (format && (format->wFormatTag == WAVE_FORMAT_AAC_MS))
 		return mediacodec_aac_dsp_supports_format(format, encode);
@@ -1669,6 +1758,8 @@ BOOL freerdp_dsp_context_reset(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 {
 	if (!context || !targetFormat)
 		return FALSE;
+	if (!audio_format_is_valid(targetFormat))
+		return FALSE;
 
 	if (targetFormat->wFormatTag == WAVE_FORMAT_AAC_MS)
 	{
@@ -1690,6 +1781,7 @@ BOOL freerdp_dsp_context_reset(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 #if defined(WITH_DSP_FFMPEG)
 	return freerdp_dsp_ffmpeg_context_reset(context, targetFormat);
 #else
+	ZeroMemory(&context->adpcm, sizeof(context->adpcm));
 	context->common.format = *targetFormat;
 
 	switch (context->common.format.wFormatTag)
@@ -1728,6 +1820,17 @@ BOOL freerdp_dsp_context_reset(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 			Stream_ResetPosition(context->common.buffer);
 		}
 		break;
+#if defined(WITH_GSM)
+		case WAVE_FORMAT_GSM610:
+		{
+			/* start with a new block */
+			int index = 0;
+			if (gsm_option(context->gsm, GSM_OPT_FRAME_INDEX, &index) < 0)
+				return FALSE;
+			Stream_ResetPosition(context->common.buffer);
+		}
+		break;
+#endif
 		default:
 			break;
 	}
@@ -1795,6 +1898,9 @@ BOOL freerdp_dsp_context_reset(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 	{
 		faacEncConfigurationPtr cfg = nullptr;
 
+		if (targetFormat->wBitsPerSample != 16)
+			return FALSE;
+
 		if (context->faac)
 			faacEncClose(context->faac);
 
@@ -1820,6 +1926,12 @@ BOOL freerdp_dsp_context_reset(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 	{
 		soxr_io_spec_t iospec = soxr_io_spec(SOXR_INT16, SOXR_INT16);
 		soxr_error_t error = nullptr;
+
+		/* SOXR operates on 16 bit PCM samples only. Variable-length codecs like GSM610 have no
+		 * sample width and report wBitsPerSample == 0, they must not be rejected here. */
+		if ((context->common.format.wBitsPerSample != 16) &&
+		    (context->common.format.wBitsPerSample != 0))
+			return FALSE;
 
 		soxr_delete(context->sox);
 		context->sox =

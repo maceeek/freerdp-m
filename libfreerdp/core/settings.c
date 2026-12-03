@@ -46,6 +46,7 @@
 #include "../core/utils.h"
 #include "../crypto/certificate.h"
 #include "../crypto/privatekey.h"
+#include "../core/aad_cloud.h"
 #include "capabilities.h"
 
 #define TAG FREERDP_TAG("settings")
@@ -785,6 +786,59 @@ static BOOL freerdp_settings_client_monitors_check_primary_and_origin(const rdpS
 	return rc;
 }
 
+/* See [MS-RDPBCGR] 2.2.1.3.10.1: the server ignores both scales of a monitor if either is out of
+ * range.
+ * https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/8fb3a83c-f3e2-4a81-8824-8173af03b6bc
+ */
+static void freerdp_settings_client_monitors_check_attributes(const rdpSettings* settings,
+                                                              wLog* log)
+{
+	if (!freerdp_settings_get_bool(settings, FreeRDP_HasMonitorAttributes))
+		return;
+
+	const UINT32 count = freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount);
+	for (UINT32 x = 0; x < count; x++)
+	{
+		const rdpMonitor* monitor =
+		    freerdp_settings_get_pointer_array(settings, FreeRDP_MonitorDefArray, x);
+		WINPR_ASSERT(monitor);
+
+		const UINT32 desktop = monitor->attributes.desktopScaleFactor;
+		const UINT32 device = monitor->attributes.deviceScaleFactor;
+		if ((desktop < 100) || (desktop > 500) ||
+		    ((device != 100) && (device != 140) && (device != 180)))
+			WLog_Print(log, WLOG_WARN,
+			           "Monitor %" PRIu32 ": desktopScale %" PRIu32 ", deviceScale %" PRIu32
+			           " out of range, the server ignores both",
+			           x, desktop, device);
+	}
+}
+
+static BOOL freerdp_settings_client_monitor_scales_valid(const rdpSettings* settings, wLog* log)
+{
+	const UINT64 mask = freerdp_settings_get_uint64(settings, FreeRDP_MonitorOverrideFlags);
+	if ((mask & (FREERDP_MONITOR_OVERRIDE_DESKTOP_SCALE | FREERDP_MONITOR_OVERRIDE_DEVICE_SCALE)) ==
+	    0)
+		return TRUE;
+	if (!freerdp_settings_get_pointer(settings, FreeRDP_MonitorScales))
+		return TRUE;
+
+	const UINT32 count = freerdp_settings_get_uint32(settings, FreeRDP_NumMonitorIds);
+	for (UINT32 x = 0; x < count; x++)
+	{
+		const rdpMonitorScale* scale =
+		    freerdp_settings_get_pointer_array(settings, FreeRDP_MonitorScales, x);
+		if (scale && (scale->desktopScaleFactor != 0))
+		{
+			WLog_Print(log, WLOG_ERROR,
+			           "Inconsistent settings: per-monitor scale factors cannot be combined with "
+			           "global desktop or device scale overrides.");
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+
 BOOL freerdp_settings_check_client_after_preconnect(const rdpSettings* settings)
 {
 	wLog* log = WLog_Get(TAG);
@@ -796,6 +850,7 @@ BOOL freerdp_settings_check_client_after_preconnect(const rdpSettings* settings)
 		rc = FALSE;
 	if (!freerdp_settings_client_monitors_check_primary_and_origin(settings))
 		rc = FALSE;
+	freerdp_settings_client_monitors_check_attributes(settings, log);
 	if (!rc)
 	{
 		DWORD level = WLOG_ERROR;
@@ -810,6 +865,9 @@ BOOL freerdp_settings_check_client_after_preconnect(const rdpSettings* settings)
 		log_monitor_configuration(settings, log, level);
 		rc = FALSE;
 	}
+
+	if (!freerdp_settings_client_monitor_scales_valid(settings, log))
+		rc = FALSE;
 
 	if (freerdp_settings_get_bool(settings, FreeRDP_GatewayEnabled))
 	{
@@ -921,6 +979,8 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 		goto out_fail;
 	if (!server && !remote)
 	{
+		if (!freerdp_settings_set_bool(settings, FreeRDP_AadUseLoginHint, TRUE))
+			goto out_fail;
 		if (!freerdp_settings_set_string(settings, FreeRDP_GatewayHttpUserAgent,
 		                                 FREERDP_USER_AGENT))
 			goto out_fail;
@@ -933,19 +993,12 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 		if (!freerdp_settings_set_string(settings, FreeRDP_GatewayAvdAccessTokenFormat,
 		                                 "ms-appx-web%%3a%%2f%%2fMicrosoft.AAD.BrokerPlugin%%2f%s"))
 			goto out_fail;
-		if (!freerdp_settings_set_string(settings, FreeRDP_GatewayAvdAccessAadFormat,
-		                                 "https%%3A%%2F%%2F%s%%2F%s%%2Foauth2%%2Fnativeclient"))
-			goto out_fail;
-		if (!freerdp_settings_set_string(settings, FreeRDP_GatewayAvdScope,
-		                                 "https%3A%2F%2Fwww.wvd.microsoft.com%2F.default%20openid%"
-		                                 "20profile%20offline_access"))
 
+		if (!freerdp_utils_aad_apply_known_configuration(settings, "commercial"))
 			goto out_fail;
+
 		if (!freerdp_settings_set_string(settings, FreeRDP_GatewayAvdClientID,
 		                                 "a85cf173-4192-42f8-81fa-777a763e6e2c"))
-			goto out_fail;
-		if (!freerdp_settings_set_string(settings, FreeRDP_GatewayAzureActiveDirectory,
-		                                 "login.microsoftonline.com"))
 			goto out_fail;
 		if (!freerdp_settings_set_string(settings, FreeRDP_GatewayAvdAadtenantid, "common"))
 			goto out_fail;
@@ -1041,7 +1094,8 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 	    !freerdp_settings_set_bool(settings, FreeRDP_Fullscreen, FALSE) ||
 	    !freerdp_settings_set_bool(settings, FreeRDP_GrabKeyboard, TRUE) ||
 	    !freerdp_settings_set_bool(settings, FreeRDP_Decorations, TRUE) ||
-	    !freerdp_settings_set_uint32(settings, FreeRDP_RdpVersion, RDP_VERSION_10_12) ||
+	    !freerdp_settings_set_uint32(settings, FreeRDP_RdpVersion,
+	                                 remote ? 0 : RDP_VERSION_10_12) ||
 	    !freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, 32) ||
 	    !freerdp_settings_set_bool(settings, FreeRDP_AadSecurity, FALSE) ||
 	    !freerdp_settings_set_bool(settings, FreeRDP_ExtSecurity, TRUE) ||
@@ -1136,7 +1190,9 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 	if (!settings_init_computer_name(settings))
 		goto out_fail;
 
-	if (!freerdp_settings_set_pointer_len(settings, FreeRDP_RdpServerCertificate, nullptr, 1))
+	/* a peer's certificate is nullptr until it sends one */
+	if (!freerdp_settings_set_pointer_len(settings, FreeRDP_RdpServerCertificate, nullptr,
+	                                      remote ? 0 : 1))
 		goto out_fail;
 
 	if (!freerdp_capability_buffer_resize(settings, 32, FALSE))
@@ -1296,6 +1352,8 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 	    !freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444, FALSE) ||
 	    !freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAV1, TRUE) ||
 	    !freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecAV1Profile, 1) ||
+	    !freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAV2, TRUE) ||
+	    !freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecAV2Profile, 1) ||
 	    !freerdp_settings_set_bool(settings, FreeRDP_GfxSendQoeAck, FALSE) ||
 	    !freerdp_settings_set_bool(settings, FreeRDP_SupportDisplayControl, TRUE))
 		goto out_fail;
@@ -1396,16 +1454,23 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 		goto out_fail;
 
 	{
-		const BOOL enable = freerdp_settings_get_bool(settings, FreeRDP_ServerMode);
+		const BOOL isServer = freerdp_settings_get_bool(settings, FreeRDP_ServerMode);
 		{
-			const FreeRDP_Settings_Keys_Bool keys[] = { FreeRDP_SupportGraphicsPipeline,
-				                                        FreeRDP_SupportStatusInfoPdu,
-				                                        FreeRDP_SupportErrorInfoPdu,
-				                                        FreeRDP_SupportAsymetricKeys };
+			struct keypairs
+			{
+				FreeRDP_Settings_Keys_Bool key;
+				BOOL val;
+			};
+
+			const struct keypairs keys[] = { { FreeRDP_SupportGraphicsPipeline, isServer },
+				                             { FreeRDP_SupportStatusInfoPdu, TRUE },
+				                             { FreeRDP_SupportErrorInfoPdu, TRUE },
+				                             { FreeRDP_SupportAsymetricKeys, TRUE } };
 
 			for (size_t x = 0; x < ARRAYSIZE(keys); x++)
 			{
-				if (!freerdp_settings_set_bool(settings, keys[x], enable))
+				const struct keypairs* cur = &keys[x];
+				if (!freerdp_settings_set_bool(settings, cur->key, cur->val))
 					goto out_fail;
 			}
 		}
@@ -1422,7 +1487,7 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 
 	char buffer[64] = WINPR_C_ARRAY_INIT;
 	if (!freerdp_settings_set_string(settings, FreeRDP_CorrelationId,
-	                                 guid2str(&corrId, buffer, sizeof(buffer))))
+	                                 freerdp_guid2str(&corrId, buffer, sizeof(buffer))))
 		goto out_fail;
 
 	if (!settings_load_hkey_local_machine(settings))
@@ -1453,9 +1518,7 @@ static void freerdp_settings_free_internal(rdpSettings* settings)
 
 static void freerdp_settings_free_internal_ensure_reset(rdpSettings* settings)
 {
-	settings->ServerLicenseProductIssuersCount = 0;
-	settings->ServerLicenseProductIssuers = nullptr;
-
+	freerdp_server_license_issuers_free(settings);
 	settings->ReceivedCapabilitiesSize = 0;
 }
 
@@ -1489,6 +1552,7 @@ static BOOL freerdp_settings_int_buffer_copy(rdpSettings* dst, const rdpSettings
 		{ FreeRDP_ServerCertificateLength, FreeRDP_ServerCertificate },
 		{ FreeRDP_ChannelDefArraySize, FreeRDP_ChannelDefArray },
 		{ FreeRDP_NumMonitorIds, FreeRDP_MonitorIds },
+		{ FreeRDP_NumMonitorIds, FreeRDP_MonitorScales },
 		{ FreeRDP_BitmapCacheV2NumCells, FreeRDP_BitmapCacheV2CellInfo },
 		{ FreeRDP_RedirectionPasswordLength, FreeRDP_RedirectionPassword },
 		{ FreeRDP_RedirectionTsvUrlLength, FreeRDP_RedirectionTsvUrl },
@@ -1937,5 +2001,33 @@ BOOL freerdp_settings_enforce_consistency(rdpSettings* settings)
 			          "Gateway enabled but GatewayHostname is empty, deactivating gateway support");
 		}
 	}
+
+	if (!freerdp_settings_get_bool(settings, FreeRDP_ServerMode))
+	{
+		const char* licenses = freerdp_settings_get_string(settings, FreeRDP_LicenseStorePath);
+		if (!licenses)
+		{
+			const char* config = freerdp_settings_get_string(settings, FreeRDP_ConfigPath);
+			if (!config)
+			{
+				WLog_ERR(TAG, "ConfigPath missing, can not continue.");
+				return FALSE;
+			}
+			char* path = GetCombinedPath(config, "licenses");
+			if (!path)
+			{
+				WLog_ERR(TAG, "Failed to create license store path from config path %s", config);
+				return FALSE;
+			}
+			const BOOL rc = freerdp_settings_set_string(settings, FreeRDP_LicenseStorePath, path);
+			winpr_zfree(path);
+			if (!rc)
+			{
+				WLog_ERR(TAG, "Failed to update LicenseStorePath to %s", path);
+				return FALSE;
+			}
+		}
+	}
+
 	return TRUE;
 }

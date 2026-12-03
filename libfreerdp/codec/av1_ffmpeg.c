@@ -100,6 +100,9 @@ struct S_AV1_FFMPEG_CONTEXT
 	UINT32 bitrate;
 	UINT32 usage;
 	UINT32 quality;
+	UINT32 cqLevel; /* FREERDP_AV1_CONTEXT_OPTION_CQ_LEVEL, 0: from quality */
+	UINT32 threads; /* libaom only, kept for get_option */
+	UINT32 speed;   /* libaom only, kept for get_option */
 	BOOL dirty;
 	BOOL i444;
 	BOOL forceKeyframe;
@@ -280,6 +283,8 @@ static BOOL av1_ffmpeg_alloc_chroma(AV1_FFMPEG_CONTEXT* ctx)
 
 static int av1_ffmpeg_cq(const AV1_FFMPEG_CONTEXT* ctx)
 {
+	if (ctx->cqLevel != 0)
+		return (int)ctx->cqLevel;
 	/* 100 -> 20 (visually lossless for desktop content), 0 -> 45 */
 	const UINT32 quality = MIN(ctx->quality, 100);
 	return 45 - (int)((quality * 25 + 50) / 100);
@@ -804,11 +809,30 @@ BOOL av1_ffmpeg_set_option(AV1_FFMPEG_CONTEXT* ctx, FREERDP_AV1_CONTEXT_OPTION o
 		case FREERDP_AV1_CONTEXT_OPTION_QUALITY:
 			if (value > 100)
 				return FALSE;
-			ctx->dirty |= ctx->quality != value;
+			ctx->dirty |= (ctx->quality != value) || (ctx->cqLevel != 0);
 			ctx->quality = value;
+			ctx->cqLevel = 0; /* the last one set of quality and CQ level applies */
 			return TRUE;
 		case FREERDP_AV1_CONTEXT_OPTION_KEYFRAME:
 			ctx->forceKeyframe = value != 0;
+			return TRUE;
+		case FREERDP_AV1_CONTEXT_OPTION_CQ_LEVEL:
+			if (value > 63)
+				return FALSE;
+			ctx->dirty |= ctx->cqLevel != value;
+			ctx->cqLevel = value;
+			return TRUE;
+		case FREERDP_AV1_CONTEXT_OPTION_THREADS:
+			/* libaom only, the GPU encoders have no thread count */
+			if (value > 64)
+				return FALSE;
+			ctx->threads = value;
+			return TRUE;
+		case FREERDP_AV1_CONTEXT_OPTION_SPEED:
+			/* libaom only (cpu-used), the GPU encoders keep their low latency preset */
+			if (value > 12)
+				return FALSE;
+			ctx->speed = value;
 			return TRUE;
 		default:
 			WLog_Print(ctx->log, WLOG_ERROR, "Unknown FREERDP_AV1_CONTEXT_OPTION[0x%08" PRIx32 "]",
@@ -835,6 +859,12 @@ UINT32 av1_ffmpeg_get_option(AV1_FFMPEG_CONTEXT* ctx, FREERDP_AV1_CONTEXT_OPTION
 			return ctx->usage;
 		case FREERDP_AV1_CONTEXT_OPTION_QUALITY:
 			return ctx->quality;
+		case FREERDP_AV1_CONTEXT_OPTION_CQ_LEVEL:
+			return ctx->cqLevel;
+		case FREERDP_AV1_CONTEXT_OPTION_THREADS:
+			return ctx->threads;
+		case FREERDP_AV1_CONTEXT_OPTION_SPEED:
+			return ctx->speed;
 		default:
 			return 0;
 	}

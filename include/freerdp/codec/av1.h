@@ -47,6 +47,10 @@ extern "C"
 		FREERDP_AV1_CONTEXT_OPTION_RATECONTROL,
 		FREERDP_AV1_CONTEXT_OPTION_BITRATE,
 		FREERDP_AV1_CONTEXT_OPTION_USAGETYPE,
+		FREERDP_AV1_CONTEXT_OPTION_CQ_LEVEL, /**< the quality of FREERDP_AV1_Q and FREERDP_AV1_CQ,
+		                                          1 to 63 (lower is better); 0 leaves libaom's */
+		FREERDP_AV1_CONTEXT_OPTION_THREADS,  /**< encoder threads, 0 for up to 4 */
+		FREERDP_AV1_CONTEXT_OPTION_SPEED,    /**< libaom's cpu-used, 0 (slowest) to 12 */
 		FREERDP_AV1_CONTEXT_OPTION_QUALITY,  /**< freerdp-m: 0 (worst) - 100 (best) for the
 		                                      * FREERDP_AV1_CQ and FREERDP_AV1_Q rate controls */
 		FREERDP_AV1_CONTEXT_OPTION_KEYFRAME, /**< freerdp-m, set only: encode the next frame as a

@@ -23,6 +23,7 @@
 
 #include "sdl_window.hpp"
 #include "sdl_utils.hpp"
+#include "sdl_overlay.hpp"
 
 #include <freerdp/utils/string.h>
 
@@ -73,12 +74,14 @@ SdlWindow::SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect&
 }
 
 SdlWindow::SdlWindow(SdlWindow&& other) noexcept
-    : _window(other._window), _renderer(other._renderer), _renderTarget(other._renderTarget),
-      _gdiTexture(other._gdiTexture), _gdiTextureW(other._gdiTextureW),
-      _gdiTextureH(other._gdiTextureH), _initialW(other._initialW), _initialH(other._initialH),
-      _displayID(other._displayID), _offset_x(other._offset_x), _offset_y(other._offset_y),
-      _monitor(other._monitor)
+    : _window(other._window), _videoOverlays(std::move(other._videoOverlays)),
+      _renderer(other._renderer), _renderTarget(other._renderTarget),
+      _gdiTexture(other._gdiTexture), _overlayPainter(std::move(other._overlayPainter)),
+      _gdiTextureW(other._gdiTextureW), _gdiTextureH(other._gdiTextureH),
+      _initialW(other._initialW), _initialH(other._initialH), _displayID(other._displayID),
+      _offset_x(other._offset_x), _offset_y(other._offset_y), _monitor(other._monitor)
 {
+	other._videoOverlays.clear();
 	other._window = nullptr;
 	other._renderer = nullptr;
 	other._renderTarget = nullptr;
@@ -87,6 +90,10 @@ SdlWindow::SdlWindow(SdlWindow&& other) noexcept
 
 SdlWindow::~SdlWindow()
 {
+	for (auto& o : _videoOverlays)
+		SDL_DestroyTexture(o.second.texture);
+	/* its text lives in the renderer */
+	_overlayPainter.reset();
 	if (_gdiTexture)
 		SDL_DestroyTexture(_gdiTexture);
 	if (_renderTarget)
@@ -254,6 +261,13 @@ bool SdlWindow::resizeToScale()
 
 	float pd = SDL_GetWindowPixelDensity(_window);
 	if (pd <= 0.0f)
+		pd = 1.0f;
+
+	/* On macOS window sizes are in points, and a HighDPI display has more than one pixel
+	 * per point. Keep the requested size in points, like the native mac client did, and let
+	 * local scaling fill the window. Dividing by the pixel density would make the window a
+	 * quarter of the expected area on a Retina display. */
+	if (isHighDPIWindowsMode(_window) == MODE_MACOS)
 		pd = 1.0f;
 
 	const int targetW = static_cast<int>(std::ceil(static_cast<float>(_initialW) / pd));
@@ -509,10 +523,8 @@ SDL_Rect SdlWindow::rect(SDL_Window* window, bool forceAsPrimary)
 	if (!SDL_GetWindowSizeInPixels(window, &rect.w, &rect.h))
 		return {};
 
-	const auto flags = SDL_GetWindowFlags(window);
-	const auto mask = SDL_WINDOW_FULLSCREEN;
-	const auto fs = (flags & mask) == mask;
-	if (tryFallback(fs))
+	const bool placeholder = (rect.w < 200) || (rect.h < 200);
+	if (placeholder && tryFallback(true))
 	{
 		/* On wlroots compositors (Sway, river, etc.), windows that are hidden/unmapped
 		 * don't get their actual display dimensions. The dummy window returns its creation size
@@ -539,13 +551,22 @@ SDL_Rect SdlWindow::rect(SDL_Window* window, bool forceAsPrimary)
 			rect.w = displayBounds.w;
 			rect.h = displayBounds.h;
 
-			const float contentScale = SDL_GetDisplayContentScale(displayID);
-			if (contentScale > 1.0f)
+			float factor = 1.0f;
+			const auto mode = SDL_GetCurrentDisplayMode(displayID);
+			if (mode && (mode->pixel_density > 1.0f))
+				factor = mode->pixel_density;
+			else
+			{
+				const float contentScale = SDL_GetDisplayContentScale(displayID);
+				if (contentScale > 1.0f)
+					factor = contentScale;
+			}
+			if (factor > 1.0f)
 			{
 				const auto fw = static_cast<float>(rect.w);
 				const auto fh = static_cast<float>(rect.h);
-				rect.w = static_cast<int>(std::roundf(fw * contentScale));
-				rect.h = static_cast<int>(std::roundf(fh * contentScale));
+				rect.w = static_cast<int>(std::roundf(fw * factor));
+				rect.h = static_cast<int>(std::roundf(fh * factor));
 			}
 		}
 	}
@@ -647,7 +668,7 @@ bool SdlWindow::render(const SDL_Rect& srcRect, const SDL_Rect& dstRect)
 	return true;
 }
 
-void SdlWindow::updateSurface()
+void SdlWindow::updateSurface(const SdlOverlay* overlay)
 {
 	if (!_renderer)
 		return;
@@ -659,8 +680,105 @@ void SdlWindow::updateSurface()
 		return;
 	if (!SDL_RenderTexture(_renderer, _renderTarget, nullptr, nullptr))
 		return;
+	drawVideoOverlays();
+	/* over the picture, never into it */
+	if (overlay && overlay->visible())
+		drawOverlay(*overlay);
 	if (!SDL_RenderPresent(_renderer))
 		return;
+}
+
+void SdlWindow::drawVideoOverlays()
+{
+	for (const auto& entry : _videoOverlays)
+	{
+		const auto& o = entry.second;
+		if (!o.visible || !o.texture || (o.dst.w <= 0) || (o.dst.h <= 0))
+			continue;
+		if (o.clip.empty())
+		{
+			std::ignore = SDL_RenderTexture(_renderer, o.texture, nullptr, &o.dst);
+			continue;
+		}
+		/* each visible part, with the part of the texture it shows */
+		const float sx = static_cast<float>(o.w) / o.dst.w;
+		const float sy = static_cast<float>(o.h) / o.dst.h;
+		for (const auto& c : o.clip)
+		{
+			SDL_FRect part{};
+			if (!SDL_GetRectIntersectionFloat(&c, &o.dst, &part))
+				continue;
+			const SDL_FRect src{ (part.x - o.dst.x) * sx, (part.y - o.dst.y) * sy, part.w * sx,
+				                 part.h * sy };
+			std::ignore = SDL_RenderTexture(_renderer, o.texture, &src, &part);
+		}
+	}
+}
+
+bool SdlWindow::setVideoOverlay(Uint64 id, const void* pixels, int pitch, int w, int h,
+                                const SDL_FRect& dst, const std::vector<SDL_FRect>& clip,
+                                bool visible)
+{
+	if (!_renderer || (w <= 0) || (h <= 0))
+		return false;
+	auto& o = _videoOverlays[id];
+	if (!o.texture || (o.w != w) || (o.h != h))
+	{
+		if (o.texture)
+			SDL_DestroyTexture(o.texture);
+		o.texture =
+		    SDL_CreateTexture(_renderer, SDL_PIXELFORMAT_BGRA32, SDL_TEXTUREACCESS_STREAMING, w, h);
+		if (!o.texture)
+		{
+			SDL_LogError(SDL_LOG_CATEGORY_RENDER, "SDL_CreateTexture: %s", SDL_GetError());
+			_videoOverlays.erase(id);
+			return false;
+		}
+		/* the video is opaque: its alpha is not for us to blend */
+		std::ignore = SDL_SetTextureBlendMode(o.texture, SDL_BLENDMODE_NONE);
+		o.w = w;
+		o.h = h;
+	}
+	if (pixels && !SDL_UpdateTexture(o.texture, nullptr, pixels, pitch))
+	{
+		SDL_LogError(SDL_LOG_CATEGORY_RENDER, "SDL_UpdateTexture: %s", SDL_GetError());
+		return false;
+	}
+	o.dst = dst;
+	o.clip = clip;
+	o.visible = visible;
+	return true;
+}
+
+void SdlWindow::pruneVideoOverlays(const std::function<bool(Uint64)>& keep)
+{
+	for (auto it = _videoOverlays.begin(); it != _videoOverlays.end();)
+	{
+		if (keep(it->first))
+			++it;
+		else
+		{
+			SDL_DestroyTexture(it->second.texture);
+			it = _videoOverlays.erase(it);
+		}
+	}
+}
+
+const char* SdlWindow::rendererName() const
+{
+	return _renderer ? SDL_GetRendererName(_renderer) : nullptr;
+}
+
+void SdlWindow::drawOverlay(const SdlOverlay& overlay)
+{
+	if (!_overlayPainter)
+		_overlayPainter = std::make_unique<SdlOverlayPainter>(_renderer);
+
+	int w = 0;
+	int h = 0;
+	if (!SDL_GetCurrentRenderOutputSize(_renderer, &w, &h))
+		return;
+	_overlayPainter->draw(overlay, w, h, SDL_GetWindowDisplayScale(_window));
 }
 
 bool SdlWindow::paintResizeFrame(SDL_Surface* surface, SDL_Point off, bool contentChanged,
@@ -743,6 +861,7 @@ bool SdlWindow::paintResizeFrame(SDL_Surface* surface, SDL_Point off, bool conte
 	if (!SDL_SetRenderTarget(_renderer, nullptr))
 		return false;
 	std::ignore = SDL_RenderTexture(_renderer, _renderTarget, nullptr, nullptr);
+	drawVideoOverlays();
 	std::ignore = SDL_RenderPresent(_renderer);
 	return true;
 }

@@ -1826,6 +1826,17 @@ static void freerdp_client_print_keyboard_list(void)
 	                                        RDP_KEYBOARD_LAYOUT_TYPE_IME);
 }
 
+static void freerdp_client_print_clouds_list(void)
+{
+	size_t count = 0;
+	const char** list = freerdp_utils_aad_configuration_list(&count);
+
+	for (size_t x = 0; x < count; x++)
+	{
+		printf("%" PRIuz ": '%s'\n", x, list[x]);
+	}
+}
+
 static void freerdp_client_print_timezone_list(void)
 {
 	DWORD index = 0;
@@ -1919,6 +1930,8 @@ static int evaluate_result(int argc, char* argv[], int rc, rdpSettings* settings
 
 	if (arg->Flags & COMMAND_LINE_ARGUMENT_PRESENT)
 	{
+		if (option_equals("clouds", arg->Value))
+			freerdp_client_print_clouds_list();
 		if (option_equals("timezones", arg->Value))
 			freerdp_client_print_timezone_list();
 		else if (option_equals("tune", arg->Value))
@@ -2531,8 +2544,16 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg)
 		{
 			BOOL GfxH264 = FALSE;
 			BOOL GfxAVC444 = FALSE;
+			BOOL GfxAVCMixed = FALSE;
 			BOOL RemoteFxCodec = FALSE;
 			BOOL GfxProgressive = FALSE;
+#if defined(WITH_GFX_AV1)
+			BOOL GfxAV1 = FALSE;
+#endif
+#if defined(WITH_GFX_AV2)
+			BOOL GfxAV2 = FALSE;
+#endif
+			/* A codec named and on is picked: then the codecs not picked are offered no more. */
 			BOOL codecSelected = FALSE;
 
 			for (size_t x = 0; x < count; x++)
@@ -2555,6 +2576,15 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg)
 						rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 					else
 						GfxH264 = bval != PARSE_OFF;
+					codecSelected = TRUE;
+				}
+				else if (option_starts_with("AVC-mixed", val))
+				{
+					const PARSE_ON_OFF_RESULT bval = parse_on_off_option(val);
+					if (bval == PARSE_FAIL)
+						rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+					else
+						GfxAVCMixed = bval != PARSE_OFF;
 					codecSelected = TRUE;
 				}
 				else
@@ -2649,12 +2679,87 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg)
 
 					if (enabled || (bval != PARSE_FAIL))
 					{
+						/* AV1:off alone turns AV1 off and leaves the others as they are */
+						GfxAV1 = enabled;
+						if (enabled)
+							codecSelected = TRUE;
 						if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAV1, enabled))
 							rc = COMMAND_LINE_ERROR;
 						else if (!freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecAV1Profile,
 						                                      profile))
 							rc = COMMAND_LINE_ERROR;
 					}
+				}
+#endif
+#if defined(WITH_GFX_AV2)
+				else if (option_starts_with("AV2", val))
+				{
+					uint32_t profile = 1;
+					BOOL enabled = FALSE;
+					const PARSE_ON_OFF_RESULT bval = parse_on_off_option(val);
+					if (bval == PARSE_FAIL)
+					{
+						if (_stricmp("av2:i420", val) == 0)
+						{
+							enabled = TRUE;
+							profile = 0;
+						}
+						else if (_stricmp("av2:i444", val) == 0)
+						{
+							enabled = TRUE;
+							profile = 1;
+						}
+						else
+							rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+					}
+					else
+						enabled = bval != PARSE_OFF; /* a bare AV2 turns it on */
+
+					if (enabled || (bval != PARSE_FAIL))
+					{
+						/* AV2:off alone turns AV2 off and leaves the others as they are */
+						GfxAV2 = enabled;
+						if (enabled)
+							codecSelected = TRUE;
+						if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAV2, enabled))
+							rc = COMMAND_LINE_ERROR;
+						else if (!freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecAV2Profile,
+						                                      profile))
+							rc = COMMAND_LINE_ERROR;
+					}
+				}
+#endif
+#if defined(WITH_GFX_AZURE)
+				else if (option_starts_with("HEVC", val))
+				{
+					const PARSE_ON_OFF_RESULT bval = parse_on_off_option(val);
+					if (bval == PARSE_FAIL)
+					{
+						if (_stricmp("hevc:i420", val) == 0)
+						{
+							if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC, TRUE))
+								rc = COMMAND_LINE_ERROR;
+							else if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444,
+							                                    FALSE))
+								rc = COMMAND_LINE_ERROR;
+						}
+						else if (_stricmp("hevc:i444", val) == 0)
+						{
+							if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC, TRUE))
+								rc = COMMAND_LINE_ERROR;
+							else if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444,
+							                                    TRUE))
+								rc = COMMAND_LINE_ERROR;
+						}
+						else
+							rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+					}
+					else if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC,
+					                                    bval != PARSE_OFF))
+						rc = COMMAND_LINE_ERROR;
+					else if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecHEVC444,
+					                                    bval != PARSE_OFF))
+						rc = COMMAND_LINE_ERROR;
 				}
 #endif
 				else
@@ -2665,6 +2770,8 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg)
 			{
 				if (!freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444, GfxAVC444))
 					rc = COMMAND_LINE_ERROR;
+				if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAVCMM, GfxAVCMixed))
+					rc = COMMAND_LINE_ERROR;
 				if (!freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444v2, GfxAVC444))
 					rc = COMMAND_LINE_ERROR;
 				if (!freerdp_settings_set_bool(settings, FreeRDP_GfxH264, GfxH264))
@@ -2673,6 +2780,14 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg)
 					rc = COMMAND_LINE_ERROR;
 				if (!freerdp_settings_set_bool(settings, FreeRDP_GfxProgressive, GfxProgressive))
 					rc = COMMAND_LINE_ERROR;
+#if defined(WITH_GFX_AV1)
+				if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAV1, GfxAV1))
+					rc = COMMAND_LINE_ERROR;
+#endif
+#if defined(WITH_GFX_AV2)
+				if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAV2, GfxAV2))
+					rc = COMMAND_LINE_ERROR;
+#endif
 			}
 		}
 		CommandLineParserFree(ptr);
@@ -3029,6 +3144,70 @@ static int parse_size_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT
 }
 
 WINPR_ATTR_NODISCARD
+static BOOL parse_monitor_scale_factor(const char* value, UINT32* result)
+{
+	WINPR_ASSERT(result);
+
+	if (!value || (*value < '0') || (*value > '9'))
+		return FALSE;
+
+	char* end = nullptr;
+	errno = 0;
+	const unsigned long long rc = strtoull(value, &end, 10);
+	if ((errno != 0) || !end || (*end != '\0') || (rc > UINT32_MAX))
+		return FALSE;
+
+	*result = (UINT32)rc;
+	return TRUE;
+}
+
+/* Parse one /monitors entry: <id>[:<desktop>[:<device>]]. Omitted factors are 0 and keep the
+ * detected value; an omitted device factor defaults to 100 if a desktop factor is given. */
+WINPR_ATTR_NODISCARD
+static BOOL parse_monitor_entry(char* value, UINT32* id, rdpMonitorScale* scale)
+{
+	WINPR_ASSERT(value);
+	WINPR_ASSERT(id);
+	WINPR_ASSERT(scale);
+
+	char* desktop = strchr(value, ':');
+	char* device = nullptr;
+	if (desktop)
+	{
+		*desktop++ = '\0';
+		device = strchr(desktop, ':');
+		if (device)
+			*device++ = '\0';
+	}
+
+	LONGLONG val = 0;
+	if (!value_to_int(value, &val, 0, UINT16_MAX))
+		return FALSE;
+	*id = (UINT32)val;
+
+	*scale = (rdpMonitorScale){ 0 };
+	if (!desktop)
+		return TRUE;
+
+	if (!parse_monitor_scale_factor(desktop, &scale->desktopScaleFactor) ||
+	    (scale->desktopScaleFactor < 100) || (scale->desktopScaleFactor > 500))
+	{
+		WLog_ERR(TAG, "/monitors: desktop scale must be 100..500, got '%s'", desktop);
+		return FALSE;
+	}
+
+	scale->deviceScaleFactor = 100;
+	if (device && (!parse_monitor_scale_factor(device, &scale->deviceScaleFactor) ||
+	               ((scale->deviceScaleFactor != 100) && (scale->deviceScaleFactor != 140) &&
+	                (scale->deviceScaleFactor != 180))))
+	{
+		WLog_ERR(TAG, "/monitors: device scale must be 100, 140 or 180, got '%s'", device);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+WINPR_ATTR_NODISCARD
 static int parse_monitors_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg)
 {
 	WINPR_ASSERT(settings);
@@ -3036,8 +3215,8 @@ static int parse_monitors_options(rdpSettings* settings, const COMMAND_LINE_ARGU
 
 	if (arg->Flags & COMMAND_LINE_VALUE_PRESENT)
 	{
+		int rc = COMMAND_LINE_ERROR;
 		size_t count = 0;
-		UINT32* MonitorIds = nullptr;
 		char** ptr = CommandLineParseCommaSeparatedValues(arg->Value, &count);
 
 		if (!ptr)
@@ -3047,23 +3226,36 @@ static int parse_monitors_options(rdpSettings* settings, const COMMAND_LINE_ARGU
 			count = 16;
 
 		if (!freerdp_settings_set_pointer_len(settings, FreeRDP_MonitorIds, nullptr, count))
-		{
-			CommandLineParserFree(ptr);
-			return COMMAND_LINE_ERROR;
-		}
+			goto fail;
 
-		MonitorIds = freerdp_settings_get_pointer_array_writable(settings, FreeRDP_MonitorIds, 0);
+		BOOL scaled = FALSE;
 		for (UINT32 i = 0; i < count; i++)
 		{
-			LONGLONG val = 0;
+			UINT32 id = 0;
+			rdpMonitorScale scale = { 0 };
 
-			if (!value_to_int(ptr[i], &val, 0, UINT16_MAX))
-				return COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+			if (!parse_monitor_entry(ptr[i], &id, &scale))
+			{
+				rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+				goto fail;
+			}
 
-			MonitorIds[i] = (UINT32)val;
+			if (!freerdp_settings_set_pointer_array(settings, FreeRDP_MonitorIds, i, &id) ||
+			    !freerdp_settings_set_pointer_array(settings, FreeRDP_MonitorScales, i, &scale))
+				goto fail;
+			if ((scale.desktopScaleFactor != 0) || (scale.deviceScaleFactor != 0))
+				scaled = TRUE;
 		}
 
+		/* The per-monitor scale factors travel in the monitor attributes (CS_MONITOR_EX), which
+		 * are only sent when this is set. */
+		if (scaled && !freerdp_settings_set_bool(settings, FreeRDP_HasMonitorAttributes, TRUE))
+			goto fail;
+
+		rc = 0;
+	fail:
 		CommandLineParserFree(ptr);
+		return rc;
 	}
 
 	return 0;
@@ -4054,15 +4246,12 @@ static int parse_tune_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT
 }
 
 WINPR_ATTR_NODISCARD
-static int parse_app_option_program(rdpSettings* settings, const char* cmd)
+static int enable_remote_app(rdpSettings* settings)
 {
 	const FreeRDP_Settings_Keys_Bool ids[] = { FreeRDP_RemoteApplicationMode,
 		                                       FreeRDP_RemoteAppLanguageBarSupported,
 		                                       FreeRDP_Workarea, FreeRDP_DisableWallpaper,
 		                                       FreeRDP_DisableFullWindowDrag };
-
-	if (!freerdp_settings_set_string(settings, FreeRDP_RemoteApplicationProgram, cmd))
-		return COMMAND_LINE_ERROR_MEMORY;
 
 	for (size_t y = 0; y < ARRAYSIZE(ids); y++)
 	{
@@ -4070,6 +4259,14 @@ static int parse_app_option_program(rdpSettings* settings, const char* cmd)
 			return COMMAND_LINE_ERROR;
 	}
 	return CHANNEL_RC_OK;
+}
+
+WINPR_ATTR_NODISCARD
+static int parse_app_option_program(rdpSettings* settings, const char* cmd)
+{
+	if (!freerdp_settings_set_string(settings, FreeRDP_RemoteApplicationProgram, cmd))
+		return COMMAND_LINE_ERROR_MEMORY;
+	return enable_remote_app(settings);
 }
 
 WINPR_ATTR_NODISCARD
@@ -4102,53 +4299,90 @@ static int parse_aad_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_
 		};
 		for (size_t x = 0; x < count; x++)
 		{
-			BOOL handled = FALSE;
 			const char* val = ptr[x];
-
-			if (option_starts_with("use-tenantid", val))
+			if (option_starts_with("cloud:", val))
 			{
-				PARSE_ON_OFF_RESULT bval = parse_on_off_option(val);
-				if (bval == PARSE_FAIL)
-				{
+				const char* name = &val[6];
+				if (!freerdp_utils_aad_apply_known_configuration(settings, name))
 					rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
-					break;
-				}
-				else
+				break;
+			}
+		}
+		if (rc == CHANNEL_RC_OK)
+		{
+			for (size_t x = 0; x < count; x++)
+			{
+				BOOL handled = FALSE;
+				const char* val = ptr[x];
+
+				// already handled
+				if (option_starts_with("cloud:", val))
+					continue;
+
+				if (option_starts_with("use-tenantid", val))
 				{
-					if (!freerdp_settings_set_bool(settings, FreeRDP_GatewayAvdUseTenantid,
-					                               bval != PARSE_OFF))
+					PARSE_ON_OFF_RESULT bval = parse_on_off_option(val);
+					if (bval == PARSE_FAIL)
 					{
 						rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 						break;
 					}
-				}
-				continue;
-			}
-			for (size_t y = 0; y < ARRAYSIZE(amap); y++)
-			{
-				const struct app_map* cur = &amap[y];
-				if (option_starts_with(cur->name, val))
-				{
-					const char* xval = &val[strlen(cur->name)];
-					if (cur->fkt)
-						rc = cur->fkt(settings, xval);
 					else
 					{
-						const char* name = freerdp_settings_get_name_for_key(cur->id);
-						if (!freerdp_settings_set_value_for_name(settings, name, xval))
-							rc = COMMAND_LINE_ERROR_MEMORY;
+						if (!freerdp_settings_set_bool(settings, FreeRDP_GatewayAvdUseTenantid,
+						                               bval != PARSE_OFF))
+						{
+							rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+							break;
+						}
 					}
-
-					handled = TRUE;
-					break;
+					continue;
 				}
+				else if (option_starts_with("use-login-hint", val))
+				{
+					PARSE_ON_OFF_RESULT bval = parse_on_off_option(val);
+					if (bval == PARSE_FAIL)
+					{
+						rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+						break;
+					}
+					else
+					{
+						if (!freerdp_settings_set_bool(settings, FreeRDP_AadUseLoginHint,
+						                               bval != PARSE_OFF))
+						{
+							rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+							break;
+						}
+					}
+					continue;
+				}
+				for (size_t y = 0; y < ARRAYSIZE(amap); y++)
+				{
+					const struct app_map* cur = &amap[y];
+					if (option_starts_with(cur->name, val))
+					{
+						const char* xval = &val[strlen(cur->name)];
+						if (cur->fkt)
+							rc = cur->fkt(settings, xval);
+						else
+						{
+							const char* name = freerdp_settings_get_name_for_key(cur->id);
+							if (!freerdp_settings_set_value_for_name(settings, name, xval))
+								rc = COMMAND_LINE_ERROR_MEMORY;
+						}
+
+						handled = TRUE;
+						break;
+					}
+				}
+
+				if (!handled)
+					rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+
+				if (rc != 0)
+					break;
 			}
-
-			if (!handled)
-				rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
-
-			if (rc != 0)
-				break;
 		}
 	}
 
@@ -4189,6 +4423,23 @@ static int parse_app_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_
 		{
 			BOOL handled = FALSE;
 			const char* val = ptr[x];
+
+			if (option_equals("command-pipe", val) || option_starts_with("command-pipe:", val))
+			{
+				const PARSE_ON_OFF_RESULT bval = parse_on_off_option(val);
+				if ((bval == PARSE_FAIL) ||
+				    !freerdp_settings_set_bool(settings, FreeRDP_RemoteApplicationExecFromPipe,
+				                               bval != PARSE_OFF))
+				{
+					rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+					break;
+				}
+				if (bval != PARSE_OFF)
+					rc = enable_remote_app(settings);
+				if (rc != CHANNEL_RC_OK)
+					break;
+				continue;
+			}
 
 			for (size_t y = 0; y < ARRAYSIZE(amap); y++)
 			{

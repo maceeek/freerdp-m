@@ -58,6 +58,12 @@ struct rdp_shadow_encoder
 #if defined(WITH_GFX_AV1)
 	FREERDP_AV1_CONTEXT* av1;
 #endif
+#if defined(WITH_GFX_AV2)
+	FREERDP_AV2_CONTEXT* av2;
+#endif
+#if defined(WITH_GFX_AZURE)
+	FREERDP_HEVC_CONTEXT* hevc;
+#endif
 	UINT32 fps;
 	UINT32 maxFps;
 	BOOL frameAck;

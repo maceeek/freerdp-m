@@ -693,6 +693,11 @@ static SECURITY_STATUS negotiate_mic_exchange(NEGOTIATE_CONTEXT* context, NegTok
 		output_token->mic = mic_buffers[1];
 	}
 
+	/* A peer may send a MIC unasked. Every MIC uses a sequence number, which the message
+	 * functions account for through this flag. */
+	if ((input_token->mic.cbBuffer > 0) || (output_token->mic.cbBuffer > 0))
+		context->mic = TRUE;
+
 	/* When using NTLM cipher states need to be reset after mic exchange */
 	const SSPI_PACKAGE_ID sub_id = sspi_SecureHandleGetPackageId(&context->sub_context);
 	if (!sub_id)
@@ -1159,14 +1164,15 @@ static SECURITY_STATUS SEC_ENTRY negotiate_AcceptSecurityContext(
 
 		if (IsSecurityStatusError(status))
 		{
-			if (!init_context.spnego)
-				return status;
-
-			/* Clean up any partially created sub context before falling back to
-			 * another mechanism (mirrors the mech change handling in
-			 * negotiate_InitializeSecurityContextW) */
+			/* Clean up any partially created sub context before giving up or
+			 * falling back to another mechanism (mirrors the mech change handling
+			 * in negotiate_InitializeSecurityContextW). The sub context is only
+			 * reachable through init_context here, so it would otherwise leak. */
 			if (init_context.mech)
 				init_context.mech->pkg->table->DeleteSecurityContext(&init_context.sub_context);
+
+			if (!init_context.spnego)
+				return status;
 
 			init_context.mic = TRUE;
 			first_mech = init_context.mech;

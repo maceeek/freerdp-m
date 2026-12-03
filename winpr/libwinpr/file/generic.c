@@ -538,7 +538,7 @@ BOOL WINAPI GetFileAttributesExW(LPCWSTR lpFileName, GET_FILEEX_INFO_LEVELS fInf
 DWORD WINAPI GetFileAttributesA(LPCSTR lpFileName)
 {
 	struct stat fileStat = WINPR_C_ARRAY_INIT;
-	if (lstat(lpFileName, &fileStat) != 0)
+	if (stat(lpFileName, &fileStat) != 0)
 		return INVALID_FILE_ATTRIBUTES;
 
 	return FileAttributesFromStat(lpFileName, &fileStat);
@@ -1142,6 +1142,9 @@ static void SetDosAttributesToXAttr(const char* path, DWORD dwFileAttributes)
 WINPR_ATTR_NODISCARD
 static DWORD FileAttributesFromStat(const char* path, const struct stat* fileStat)
 {
+	if (S_ISFIFO(fileStat->st_mode))
+		return INVALID_FILE_ATTRIBUTES;
+
 	DWORD dwFileAttributes = GetDosAttributesFromXAttr(path);
 
 	if (S_ISDIR(fileStat->st_mode))
@@ -1168,9 +1171,13 @@ static DWORD FileAttributesFromStat(const char* path, const struct stat* fileSta
 	if (!(fileStat->st_mode & S_IWUSR))
 		dwFileAttributes |= FILE_ATTRIBUTE_READONLY;
 
-	if (S_ISLNK(fileStat->st_mode))
-		dwFileAttributes |= FILE_ATTRIBUTE_REPARSE_POINT;
-
+	struct stat lFileStat = WINPR_C_ARRAY_INIT;
+	const int rc = lstat(path, &lFileStat);
+	if (rc == 0)
+	{
+		if (S_ISLNK(lFileStat.st_mode))
+			dwFileAttributes |= FILE_ATTRIBUTE_REPARSE_POINT;
+	}
 	return dwFileAttributes;
 }
 
@@ -1178,6 +1185,13 @@ WINPR_ATTR_NODISCARD
 static BOOL FindDataFromStat(const char* path, const struct stat* fileStat,
                              LPWIN32_FIND_DATAA lpFindFileData)
 {
+	WINPR_ASSERT(path);
+	WINPR_ASSERT(fileStat);
+	WINPR_ASSERT(lpFindFileData);
+
+	if (S_ISFIFO(fileStat->st_mode))
+		return FALSE;
+
 	UINT64 ft = 0;
 	lpFindFileData->dwFileAttributes = FileAttributesFromStat(path, fileStat);
 

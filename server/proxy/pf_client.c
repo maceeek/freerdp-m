@@ -24,6 +24,7 @@
 #include <ctype.h>
 #include <winpr/assert.h>
 #include <winpr/cast.h>
+#include <winpr/path.h>
 
 #include <freerdp/config.h>
 
@@ -56,7 +57,7 @@
 
 /* Upper bound for pClientContext::server_messages, the proxy server thread queues whatever the
  * client sends while the proxy client thread might be busy (re)connecting */
-#define PF_CLIENT_MAX_SERVER_MESSAGES 4096
+#define PF_CLIENT_MAX_SERVER_MESSAGES 4096ul
 
 static void channel_data_free(void* obj);
 
@@ -277,6 +278,21 @@ static BOOL pf_client_pre_connect(freerdp* instance)
 	if (!pf_client_use_peer_load_balance_info(pc))
 		return FALSE;
 
+	/* For each proxy client create a unique session configuration directory.
+	 * This will (mostly) be used to store license data, so the directory should stay consistent
+	 * over multiple sessions. */
+	char* sessionid = freerdp_settings_get_unique_id(settings);
+	if (!sessionid)
+		return FALSE;
+
+	char* cfg = GetKnownSubPath(KNOWN_PATH_XDG_RUNTIME_DIR, sessionid);
+	winpr_zfree(sessionid);
+
+	const BOOL rc = freerdp_settings_set_string(settings, FreeRDP_ConfigPath, cfg);
+	winpr_zfree(cfg);
+	if (!rc)
+		return FALSE;
+
 	return pf_modules_run_hook(pc->pdata->module, HOOK_TYPE_CLIENT_PRE_CONNECT, pc->pdata, pc);
 }
 
@@ -474,7 +490,19 @@ static BOOL pf_client_send_channel_data(pClientContext* pc, const proxyChannelDa
 	WINPR_ASSERT(pc);
 	WINPR_ASSERT(ev);
 
-	return Queue_Enqueue(pc->cached_server_channel_data, ev);
+	Queue_Lock(pc->cached_server_channel_data);
+	const BOOL rc = Queue_Enqueue(pc->cached_server_channel_data, ev);
+	const size_t count = Queue_Count(pc->cached_server_channel_data);
+	Queue_Unlock(pc->cached_server_channel_data);
+	if (count > PF_CLIENT_MAX_SERVER_MESSAGES)
+	{
+		PROXY_LOG_INFO(TAG, pc,
+		               "Remote not responding, %" PRIuz
+		               "[%lu max] packets queued. Assuming dead, terminating connection",
+		               count, PF_CLIENT_MAX_SERVER_MESSAGES);
+		return FALSE;
+	}
+	return rc;
 }
 
 WINPR_ATTR_NODISCARD
@@ -1371,7 +1399,7 @@ static BOOL pf_client_client_new(freerdp* instance, rdpContext* context)
 	WINPR_ASSERT(obj);
 	obj->fnObjectFree = server_message_free;
 
-	pc->interceptContextMap = HashTable_New(FALSE);
+	pc->interceptContextMap = HashTable_New(TRUE);
 	if (!pc->interceptContextMap)
 		return FALSE;
 
