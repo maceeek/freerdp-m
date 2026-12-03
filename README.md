@@ -1,6 +1,6 @@
 # FreeRDP-M
 
-FreeRDP-M is a fork of [FreeRDP](https://github.com/FreeRDP/FreeRDP) 3.33 that
+FreeRDP-M is a fork of [FreeRDP](https://github.com/FreeRDP/FreeRDP) 3.34 that
 encodes and decodes the AV1 codec of the graphics pipeline with the GPU:
 NVENC/NVDEC on NVIDIA GPUs and VAAPI on AMD GPUs such as the Radeon 800M of
 the Ryzen AI 300 series (and on Intel GPUs). It is used by
@@ -25,7 +25,7 @@ works as before:
 - The server only confirms `RDPGFX_CAPVERSION_FRDP_1` when the client
   advertised it *and* an AV1 encoder could be created. Otherwise it confirms a
   standard capability set and encodes H.264, also for FreeRDP-M clients.
-  Upstream FreeRDP (3.33) confirms AV1 without an encoder, that is fixed here.
+  Upstream FreeRDP (3.34) confirms AV1 without an encoder, that is fixed here.
 - Clients that do not advertise AV1 (mstsc, upstream packages, Remmina and
   KRDC on other distributions) get H.264.
 - The H.264 code paths are not changed.
