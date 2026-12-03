@@ -234,7 +234,16 @@ BOOL freerdp_av1_context_set_option(FREERDP_AV1_CONTEXT* av1, FREERDP_AV1_CONTEX
 {
 #if defined(WITH_AV1_FFMPEG)
 	if (av1->hw)
-		return av1_ffmpeg_set_option(av1->hw, option, value);
+	{
+		if (!av1_ffmpeg_set_option(av1->hw, option, value))
+			return FALSE;
+#if !defined(WITH_LIBAOM)
+		return TRUE;
+#endif
+		/* libaom takes over at sizes the GPU does not encode (see freerdp_av1_context_reset()),
+		 * with the same settings. It is not started while the GPU encodes, so they are only
+		 * kept below. */
+	}
 #endif
 #if defined(WITH_LIBAOM)
 	switch (option)
