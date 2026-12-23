@@ -108,7 +108,7 @@ struct S_AV1_FFMPEG_CONTEXT
 	BOOL forceKeyframe;
 	int64_t pts;
 
-	/* Planar chroma for the YUV primitives, the GPUs use interleaved NV12. */
+	/* VAAPI encoder: planar chroma from the YUV primitives, the GPU takes interleaved NV12. */
 	BYTE* chroma[2];
 	size_t chromaSize;
 	/* Encoders: pictures of an odd size, made even */
@@ -773,11 +773,11 @@ BOOL av1_ffmpeg_reset(AV1_FFMPEG_CONTEXT* ctx, UINT32 width, UINT32 height)
 	ctx->width = width;
 	ctx->height = height;
 
-	if (!av1_ffmpeg_alloc_chroma(ctx))
+	if (!ctx->encoder)
+		return av1_ffmpeg_open_decoder(ctx);
+	if ((ctx->type == AV1_HW_VAAPI) && !av1_ffmpeg_alloc_chroma(ctx))
 		return FALSE;
-	if (ctx->encoder)
-		return av1_ffmpeg_open_encoder(ctx, WLOG_WARN);
-	return av1_ffmpeg_open_decoder(ctx);
+	return av1_ffmpeg_open_encoder(ctx, WLOG_WARN);
 }
 
 BOOL av1_ffmpeg_set_option(AV1_FFMPEG_CONTEXT* ctx, FREERDP_AV1_CONTEXT_OPTION option, UINT32 value)
@@ -1075,36 +1075,17 @@ static INT32 av1_ffmpeg_convert(AV1_FFMPEG_CONTEXT* ctx, BYTE* pDstData, DWORD D
 	/* The decoded picture may be smaller than the surface, only convert what it has. */
 	const UINT32 width = MIN(nDstWidth, (UINT32)ctx->swframe->width);
 	const UINT32 height = MIN(nDstHeight, (UINT32)ctx->swframe->height);
-	const UINT32 chromaWidth = (width + 1) / 2;
-	const UINT32 chromaHeight = (height + 1) / 2;
-	if (1ull * chromaWidth * chromaHeight > ctx->chromaSize)
-	{
-		WLog_Print(ctx->log, WLOG_ERROR, "%s picture %dx%d is larger than the surface",
-		           av1_ffmpeg_backend_name(ctx), ctx->swframe->width, ctx->swframe->height);
-		return -1;
-	}
-
-	for (UINT32 y = 0; y < chromaHeight; y++)
-	{
-		const BYTE* src = &ctx->swframe->data[1][1ull * y * (size_t)ctx->swframe->linesize[1]];
-		BYTE* u = &ctx->chroma[0][1ull * y * chromaWidth];
-		BYTE* v = &ctx->chroma[1][1ull * y * chromaWidth];
-		for (UINT32 x = 0; x < chromaWidth; x++)
-		{
-			u[x] = src[2 * x];
-			v[x] = src[2 * x + 1];
-		}
-	}
 
 	primitives_t* prims = primitives_get();
 	if (!prims)
 		return -1;
 
-	const BYTE* planes[3] = { ctx->swframe->data[0], ctx->chroma[0], ctx->chroma[1] };
-	const UINT32 strides[3] = { (UINT32)ctx->swframe->linesize[0], chromaWidth, chromaWidth };
+	const BYTE* planes[2] = { ctx->swframe->data[0], ctx->swframe->data[1] };
+	const UINT32 strides[2] = { (UINT32)ctx->swframe->linesize[0],
+		                        (UINT32)ctx->swframe->linesize[1] };
 	const prim_size_t roi = { .width = width, .height = height };
 	const pstatus_t rc =
-	    prims->YUV420ToRGB_8u_P3AC4R(planes, strides, pDstData, nDstStep, DstFormat, &roi);
+	    prims->NV12ToRGB_8u_P2AC4R(planes, strides, pDstData, nDstStep, DstFormat, &roi);
 	if (rc != PRIMITIVES_SUCCESS)
 	{
 		WLog_Print(ctx->log, WLOG_ERROR, "YUV to RGB conversion failed: %d", rc);
