@@ -463,15 +463,16 @@ static UINT rdpdr_send_client_announce_reply(pClientContext* pc, pf_channel_clie
 
 WINPR_ATTR_NODISCARD
 static UINT rdpdr_process_client_name_request(pf_channel_server_context* rdpdr, wStream* s,
-                                              pClientContext* pc)
+                                              pServerContext* ps)
 {
 	UINT rc = ERROR_INVALID_DATA;
 	UINT32 unicodeFlag = 0;
 	UINT32 codePage = 0;
+	pClientContext* pc = nullptr;
 
 	WINPR_ASSERT(rdpdr);
 	WINPR_ASSERT(s);
-	WINPR_ASSERT(pc);
+	WINPR_ASSERT(ps);
 
 	EnterCriticalSection(&rdpdr->common.lock);
 	if (!rdpdr_process_server_header(TRUE, rdpdr->log, s, RDPDR_CTYP_CORE, PAKID_CORE_CLIENT_NAME,
@@ -484,7 +485,9 @@ static UINT rdpdr_process_client_name_request(pf_channel_server_context* rdpdr, 
 	Stream_Read_UINT32(s, codePage);
 	WINPR_UNUSED(codePage); /* Field is ignored */
 	Stream_Read_UINT32(s, rdpdr->common.computerNameLen);
-	if (!Stream_CheckAndLogRequiredLengthSrv(rdpdr->log, s, rdpdr->common.computerNameLen))
+	const UINT32 len = rdpdr->common.computerNameLen;
+
+	if (!Stream_CheckAndLogRequiredLengthSrv(rdpdr->log, s, len))
 	{
 		SERVER_RX_LOG(
 		    rdpdr->log, WLOG_WARN, "[%s | %s]: missing data, got %" PRIuz ", expected %" PRIu32,
@@ -492,7 +495,9 @@ static UINT rdpdr_process_client_name_request(pf_channel_server_context* rdpdr, 
 		    Stream_GetRemainingLength(s), rdpdr->common.computerNameLen);
 		goto fail;
 	}
-	void* tmp = realloc(rdpdr->common.computerName.v, rdpdr->common.computerNameLen);
+	/* The name may be empty, but realloc(ptr, 0) frees ptr and may return nullptr.
+	 * Always allocate at least one byte, so nullptr only ever means out of memory. */
+	void* tmp = realloc(rdpdr->common.computerName.v, MAX(len, 1ull));
 	if (!tmp)
 	{
 		rc = CHANNEL_RC_NO_MEMORY;
@@ -500,14 +505,15 @@ static UINT rdpdr_process_client_name_request(pf_channel_server_context* rdpdr, 
 	}
 	rdpdr->common.computerName.v = tmp;
 
-	Stream_Read(s, rdpdr->common.computerName.v, rdpdr->common.computerNameLen);
-
-	UINT32 len = rdpdr->common.computerNameLen;
+	Stream_Read(s, rdpdr->common.computerName.v, len);
 
 	/* pc->computerName* is read by the proxy client thread, which does not share
 	 * rdpdr->common.lock with us. The lock of pc->interceptContextMap is common to both. */
+	pc = proxy_data_get_client_context(ps->pdata);
+	if (!pc)
+		goto fail;
 	HashTable_Lock(pc->interceptContextMap);
-	tmp = realloc(pc->computerName.v, len);
+	tmp = realloc(pc->computerName.v, MAX(len, 1ull));
 	if (!tmp)
 	{
 		HashTable_Unlock(pc->interceptContextMap);
@@ -523,6 +529,7 @@ static UINT rdpdr_process_client_name_request(pf_channel_server_context* rdpdr, 
 	rc = CHANNEL_RC_OK;
 fail:
 	LeaveCriticalSection(&rdpdr->common.lock);
+	proxy_data_return_client_context(ps->pdata, pc);
 	return rc;
 }
 
@@ -539,7 +546,9 @@ static UINT rdpdr_send_client_name_request(pClientContext* pc, pf_channel_client
 	HashTable_Lock(pc->interceptContextMap);
 	EnterCriticalSection(&rdpdr->common.lock);
 	{
-		void* tmp = realloc(rdpdr->common.computerName.v, pc->computerNameLen);
+		/* pc->computerNameLen is 0 for an empty name and until the client has sent one,
+		 * never realloc to a size of 0 (see rdpdr_process_client_name_request) */
+		void* tmp = realloc(rdpdr->common.computerName.v, pc->computerNameLen + 1ull);
 		if (!tmp)
 		{
 			HashTable_Unlock(pc->interceptContextMap);
@@ -549,7 +558,8 @@ static UINT rdpdr_send_client_name_request(pClientContext* pc, pf_channel_client
 		rdpdr->common.computerName.v = tmp;
 		rdpdr->common.computerNameLen = pc->computerNameLen;
 		rdpdr->common.computerNameUnicode = pc->computerNameUnicode;
-		memcpy(rdpdr->common.computerName.v, pc->computerName.v, pc->computerNameLen);
+		if (pc->computerNameLen > 0)
+			memcpy(rdpdr->common.computerName.v, pc->computerName.v, pc->computerNameLen);
 	}
 	HashTable_Unlock(pc->interceptContextMap);
 	wStream* s = rdpdr_client_get_send_buffer(rdpdr, RDPDR_CTYP_CORE, PAKID_CORE_CLIENT_NAME,
@@ -1413,7 +1423,8 @@ BOOL pf_channel_rdpdr_client_handle(pClientContext* pc, UINT16 channelId, const 
 	UINT16 packetid = 0;
 #endif
 
-	WINPR_ASSERT(pc);
+	if (!pc)
+		return FALSE;
 	WINPR_ASSERT(pc->pdata);
 	WINPR_ASSERT(pc->interceptContextMap);
 	WINPR_ASSERT(channel_name);
@@ -1626,14 +1637,16 @@ static BOOL pf_channel_rdpdr_common_context_new(pf_channel_common_context* commo
 }
 
 WINPR_ATTR_NODISCARD
-static BOOL pf_channel_rdpdr_client_pass_message(pServerContext* ps, pClientContext* pc,
+static BOOL pf_channel_rdpdr_client_pass_message(pServerContext* ps,
                                                  WINPR_ATTR_UNUSED UINT16 channelId,
                                                  const char* channel_name, wStream* s)
 {
 	WINPR_ASSERT(ps);
-	WINPR_ASSERT(pc);
 
 	BOOL rc = FALSE;
+	pClientContext* pc = proxy_data_get_client_context(ps->pdata);
+	if (!pc)
+		return FALSE;
 
 	HashTable_Lock(pc->interceptContextMap);
 	pf_channel_client_context* rdpdr =
@@ -1653,6 +1666,7 @@ static BOOL pf_channel_rdpdr_client_pass_message(pServerContext* ps, pClientCont
 
 fail:
 	HashTable_Unlock(pc->interceptContextMap);
+	proxy_data_return_client_context(ps->pdata, pc);
 	return rc || !rdpdr;
 }
 
@@ -2021,7 +2035,6 @@ BOOL pf_channel_rdpdr_server_handle(pServerContext* ps, UINT16 channelId, const 
 		return FALSE;
 
 	WINPR_ASSERT(ps->pdata);
-	pClientContext* pc = proxy_data_get_client_context(ps->pdata);
 
 	wStream* s = rdpdr->common.buffer;
 
@@ -2063,7 +2076,7 @@ BOOL pf_channel_rdpdr_server_handle(pServerContext* ps, UINT16 channelId, const 
 			rdpdr->state = STATE_SERVER_EXPECT_CLIENT_NAME_REQUEST;
 			break;
 		case STATE_SERVER_EXPECT_CLIENT_NAME_REQUEST:
-			if (rdpdr_process_client_name_request(rdpdr, s, pc) != CHANNEL_RC_OK)
+			if (rdpdr_process_client_name_request(rdpdr, s, ps) != CHANNEL_RC_OK)
 				return FALSE;
 			if (rdpdr_send_server_capability_request(rdpdr) != CHANNEL_RC_OK)
 				return FALSE;
@@ -2078,16 +2091,22 @@ BOOL pf_channel_rdpdr_server_handle(pServerContext* ps, UINT16 channelId, const 
 			break;
 		case STATE_SERVER_CHANNEL_RUNNING:
 #if defined(WITH_PROXY_EMULATE_SMARTCARD)
-			if (!pf_channel_smartcard_client_emulate(pc) ||
-			    !filter_smartcard_device_list_announce_request(rdpdr, s))
+		{
+			BOOL rc = FALSE;
+			pClientContext* pc = proxy_data_get_client_context(ps->pdata);
+			const BOOL emu = pf_channel_smartcard_client_emulate(pc);
+			proxy_data_return_client_context(ps->pdata, pc);
+			if (!emu || !filter_smartcard_device_list_announce_request(rdpdr, s))
 			{
-				if (!pf_channel_rdpdr_client_pass_message(ps, pc, channelId, channel_name, s))
-					return FALSE;
+				rc = pf_channel_rdpdr_client_pass_message(ps, channelId, channel_name, s);
 			}
 			else
-				return pf_channel_smartcard_server_handle(ps, s);
+				rc = pf_channel_smartcard_server_handle(ps, s);
+
+			return rc;
+		}
 #else
-			if (!pf_channel_rdpdr_client_pass_message(ps, pc, channelId, channel_name, s))
+			if (!pf_channel_rdpdr_client_pass_message(ps, channelId, channel_name, s))
 				return FALSE;
 #endif
 			break;
@@ -2139,20 +2158,23 @@ static PfChannelResult pf_rdpdr_back_data(proxyData* pdata,
                                           const BYTE* xdata, size_t xsize, UINT32 flags,
                                           size_t totalSize)
 {
+	PfChannelResult res = PF_CHANNEL_RESULT_DROP;
 	WINPR_ASSERT(pdata);
 	WINPR_ASSERT(channel);
 
 	pClientContext* pc = proxy_data_get_client_context(pdata);
-	if (!pf_channel_rdpdr_client_handle(pc,
-	                                    WINPR_ASSERTING_INT_CAST(UINT16, channel->back_channel_id),
-	                                    channel->channel_name, xdata, xsize, flags, totalSize))
-		return PF_CHANNEL_RESULT_ERROR;
-
+	const BOOL rc = pf_channel_rdpdr_client_handle(
+	    pc, WINPR_ASSERTING_INT_CAST(UINT16, channel->back_channel_id), channel->channel_name,
+	    xdata, xsize, flags, totalSize);
 #if defined(WITH_PROXY_EMULATE_SMARTCARD)
-	if (pf_channel_smartcard_client_emulate((pClientContext*)pdata->pc))
-		return PF_CHANNEL_RESULT_DROP;
+	if (pf_channel_smartcard_client_emulate(pc))
+		res = PF_CHANNEL_RESULT_DROP;
 #endif
-	return PF_CHANNEL_RESULT_DROP;
+	proxy_data_return_client_context(pdata, pc);
+	if (!rc)
+		res = PF_CHANNEL_RESULT_ERROR;
+
+	return res;
 }
 
 WINPR_ATTR_NODISCARD
@@ -2161,6 +2183,7 @@ static PfChannelResult pf_rdpdr_front_data(proxyData* pdata,
                                            const BYTE* xdata, size_t xsize, UINT32 flags,
                                            size_t totalSize)
 {
+
 	WINPR_ASSERT(pdata);
 	WINPR_ASSERT(channel);
 
@@ -2171,7 +2194,10 @@ static PfChannelResult pf_rdpdr_front_data(proxyData* pdata,
 		return PF_CHANNEL_RESULT_ERROR;
 
 #if defined(WITH_PROXY_EMULATE_SMARTCARD)
-	if (pf_channel_smartcard_client_emulate((pClientContext*)pdata->pc))
+	pClientContext* pc = proxy_data_get_client_context(pdata);
+	const BOOL emu = pf_channel_smartcard_client_emulate(pc);
+	proxy_data_return_client_context(pdata, pc);
+	if (emu)
 		return PF_CHANNEL_RESULT_DROP;
 #endif
 	return PF_CHANNEL_RESULT_DROP;

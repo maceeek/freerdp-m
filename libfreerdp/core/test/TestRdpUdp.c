@@ -45,6 +45,7 @@
 /* [MS-RDPEUDP] 2.2.2.1 uFlags */
 #define FLAG_SYN 0x0001
 #define FLAG_ACK 0x0004
+#define FLAG_DATA 0x0008
 #define FLAG_SYNEX 0x1000
 
 /* [MS-RDPEUDP2] 2.2.1.1 Flags */
@@ -264,6 +265,47 @@ static BOOL send_aoa(TestCtx* ctx, UINT16 aoa)
 {
 	const V3Out out = { .hasAoA = TRUE, .aoa = aoa };
 	return server_send_v3(ctx, &out);
+}
+
+/* A version 1/2 source data packet, fed to the client directly through rdpudp_receive. */
+static BOOL inject_v1_data(TestCtx* ctx, UINT32 seq, const BYTE* payload, size_t payloadLength)
+{
+	BYTE wire[0x10000] = WINPR_C_ARRAY_INIT;
+	wStream sbuffer = WINPR_C_ARRAY_INIT;
+	wStream* s = Stream_StaticInit(&sbuffer, wire, sizeof(wire));
+	Stream_Write_UINT32_BE(s, 0);  /* snSourceAck: nothing of ours is acknowledged */
+	Stream_Write_UINT16_BE(s, 64); /* uReceiveWindowSize */
+	Stream_Write_UINT16_BE(s, FLAG_DATA);
+	Stream_Write_UINT32_BE(s, seq); /* snCoded */
+	Stream_Write_UINT32_BE(s, seq); /* snSourceStart */
+	Stream_Write(s, payload, payloadLength);
+	return rdpudp_receive(ctx->udp, wire, Stream_GetPosition(s));
+}
+
+/* Encodes a version 3 data packet the way server_send_v3 does, but feeds it to the client
+ * directly through rdpudp_receive: arrival does not depend on socket buffers, and the
+ * datagrams can be exactly as large as a hostile server would make them. */
+static BOOL inject_v3_data(TestCtx* ctx, UINT16 dataSeq, UINT16 channelSeq, const BYTE* payload,
+                           size_t payloadLength)
+{
+	BYTE wire[0x10000] = WINPR_C_ARRAY_INIT;
+	wStream sbuffer = WINPR_C_ARRAY_INIT;
+	wStream* s = Stream_StaticInit(&sbuffer, wire, sizeof(wire));
+
+	Stream_Seek(s, 1); /* the prefix byte */
+	Stream_Write_UINT16(s, (UINT16)(V3_DATA | (15u << 12)));
+	Stream_Write_UINT16(s, dataSeq);
+	Stream_Write_UINT16(s, channelSeq);
+	Stream_Write(s, payload, payloadLength);
+	if (Stream_GetPosition(s) < 8)
+		return FALSE;
+
+	const size_t length = Stream_GetPosition(s);
+	wire[0] = (BYTE)((7 << 5) | (V3_TYPE_STANDARD << 1));
+	const BYTE eighth = wire[7];
+	wire[7] = wire[0];
+	wire[0] = eighth;
+	return rdpudp_receive(ctx->udp, wire, length);
 }
 
 static BOOL send_ack(TestCtx* ctx, UINT16 ack)
@@ -552,6 +594,24 @@ static BOOL ctx_connect(TestCtx* ctx)
 	return FALSE;
 }
 
+/* A client connected with RDP-UDP version 2. */
+static BOOL ctx_connect_v2(TestCtx* ctx)
+{
+	SynInfo syn = WINPR_C_ARRAY_INIT;
+	if (!ctx_start(ctx, FALSE, &syn))
+		return FALSE;
+	if (!send_syn_ack(ctx, syn.initialSequence, RDPUDP_PROTOCOL_VERSION_2))
+		return FALSE;
+	for (size_t x = 0; x < 100; x++)
+	{
+		if (!pump(ctx))
+			return FALSE;
+		if (rdpudp_get_state(ctx->udp) == RDPUDP_STATE_ESTABLISHED)
+			return rdpudp_get_version(ctx->udp) == RDPUDP_PROTOCOL_VERSION_2;
+	}
+	return FALSE;
+}
+
 /* Delivers count chunks of one byte from the server, the stream moving on from channel
  * sequence *channel and data sequence *dataSeq. A batch stays well inside the socket buffer of
  * the client, which loses datagrams beyond it like any other. */
@@ -661,6 +721,99 @@ static BOOL retransmission_is_reordered_back_into_the_stream(void)
 	CHECK(send_data(&ctx, 103, 2, "b"));
 	CHECK(pump(&ctx));
 	CHECK(delivered_is(&ctx, "abcd"));
+	rc = TRUE;
+fail:
+	ctx_free(&ctx);
+	return rc;
+}
+
+/* Received datagrams are not bounded by the MTU - Windows servers exceed it during the TLS
+ * handshake - so chunks buffered behind a gap are bounded in total bytes instead. The window
+ * is 32767 chunks deep; without the bound, datagrams of up to 64 KiB would buffer close to
+ * 2 GiB per connection. Chunks beyond the budget are dropped as if lost: unacknowledged,
+ * they come back as retransmissions once the gap has closed. */
+static BOOL chunks_behind_a_gap_are_bounded_in_total_bytes(void)
+{
+	BOOL rc = FALSE;
+	TestCtx ctx = WINPR_C_ARRAY_INIT;
+	static BYTE payload[60000];
+	memset(payload, 0x5A, sizeof(payload));
+	CHECK(ctx_connect(&ctx));
+
+	CHECK(send_data(&ctx, FIRST_SEQUENCE, 1, "a"));
+	CHECK(pump(&ctx));
+	CHECK(delivered_is(&ctx, "a"));
+
+	/* channel 2 never arrives: behind the gap, 800 chunks of 60,000 bytes arrive, 48 MiB in
+	 * total. The receive budget of window × MTU (32767 × 1232 = 40,368,944 bytes) holds 672
+	 * of them; the rest are dropped as if lost. */
+	const size_t chunkSize = sizeof(payload);
+	const size_t count = 800;
+	for (size_t x = 0; x < count; x++)
+	{
+		CHECK(inject_v3_data(&ctx, (UINT16)(FIRST_SEQUENCE + 1 + x), (UINT16)(3 + x), payload,
+		                     chunkSize));
+	}
+	/* nothing moves while the gap is open */
+	CHECK(Stream_GetPosition(ctx.delivered) == 1);
+
+	/* the gap closes: the chunk next in line is exempt from the budget, and the buffered
+	 * chunks drain behind it */
+	CHECK(inject_v3_data(&ctx, (UINT16)(FIRST_SEQUENCE + 1 + count), 2, (const BYTE*)"b", 1));
+	const size_t budgeted = (32767ull * 1232ull) / chunkSize;
+	CHECK(budgeted < count);
+	CHECK(Stream_GetPosition(ctx.delivered) == 2 + budgeted * chunkSize);
+
+	/* the dropped chunks come back under new data sequence numbers and complete the stream,
+	 * the budget drained by then */
+	for (size_t x = budgeted; x < count; x++)
+	{
+		CHECK(inject_v3_data(&ctx, (UINT16)(FIRST_SEQUENCE + 2 + count + (x - budgeted)),
+		                     (UINT16)(3 + x), payload, chunkSize));
+	}
+	CHECK(Stream_GetPosition(ctx.delivered) == 2 + count * chunkSize);
+	CHECK(rdpudp_get_state(ctx.udp) == RDPUDP_STATE_ESTABLISHED);
+	rc = TRUE;
+fail:
+	ctx_free(&ctx);
+	return rc;
+}
+
+/* Versions 1 and 2 share the single sequence space of stream and datagrams; the byte budget
+ * bounds their out-of-order buffering the same way. */
+static BOOL v2_chunks_behind_a_gap_are_bounded_in_total_bytes(void)
+{
+	BOOL rc = FALSE;
+	TestCtx ctx = WINPR_C_ARRAY_INIT;
+	static BYTE payload[60000];
+	memset(payload, 0x5A, sizeof(payload));
+	CHECK(ctx_connect_v2(&ctx));
+
+	/* the stream starts at the peer's initial sequence number plus one, 0x1001 here */
+	CHECK(inject_v1_data(&ctx, 0x1001, (const BYTE*)"a", 1));
+	CHECK(delivered_is(&ctx, "a"));
+
+	/* 0x1002 never arrives: behind the gap, 800 chunks of 60,000 bytes arrive, 48 MiB in
+	 * total. The receive budget of window × MTU (32767 × 1232 = 40,368,944 bytes) holds 672
+	 * of them; the rest are dropped as if lost. */
+	const size_t chunkSize = sizeof(payload);
+	const size_t count = 800;
+	for (size_t x = 0; x < count; x++)
+		CHECK(inject_v1_data(&ctx, (UINT32)(0x1003 + x), payload, chunkSize));
+	CHECK(Stream_GetPosition(ctx.delivered) == 1);
+
+	/* the gap closes: the chunk next in line is exempt from the budget, and the buffered
+	 * chunks drain behind it */
+	CHECK(inject_v1_data(&ctx, 0x1002, (const BYTE*)"b", 1));
+	const size_t budgeted = (32767ull * 1232ull) / chunkSize;
+	CHECK(budgeted < count);
+	CHECK(Stream_GetPosition(ctx.delivered) == 2 + budgeted * chunkSize);
+
+	/* the dropped chunks come back and complete the stream, the budget drained by then */
+	for (size_t x = budgeted; x < count; x++)
+		CHECK(inject_v1_data(&ctx, (UINT32)(0x1003 + x), payload, chunkSize));
+	CHECK(Stream_GetPosition(ctx.delivered) == 2 + count * chunkSize);
+	CHECK(rdpudp_get_state(ctx.udp) == RDPUDP_STATE_ESTABLISHED);
 	rc = TRUE;
 fail:
 	ctx_free(&ctx);
@@ -1992,6 +2145,147 @@ fail:
 	return rc;
 }
 
+/* An ACK vector whose base is reported as received: count datagrams from base on arrived, and
+ * nothing is said about those below it. */
+static BOOL send_ack_vector(TestCtx* ctx, UINT16 base, size_t count)
+{
+	BYTE wire[8] = WINPR_C_ARRAY_INIT;
+	wStream sbuffer = WINPR_C_ARRAY_INIT;
+	wStream* s = Stream_StaticInit(&sbuffer, wire, sizeof(wire));
+	if ((count == 0) || (count > 63))
+		return FALSE;
+	Stream_Seek(s, 1); /* the prefix byte */
+	Stream_Write_UINT16(s, (UINT16)(V3_ACKVEC | (15u << 12)));
+	Stream_Write_UINT16(s, base);                       /* BaseSeqNum */
+	Stream_Write_UINT8(s, 1);                           /* codedAckVecSize, no timestamp */
+	Stream_Write_UINT8(s, (BYTE)(0x80 | 0x40 | count)); /* a run of received packets */
+	const size_t layout = Stream_GetPosition(s) - 1;
+	wire[0] = (BYTE)((layout << 5) | (V3_TYPE_STANDARD << 1));
+	const BYTE eighth = wire[7];
+	wire[7] = wire[0];
+	wire[0] = eighth;
+	return server_send_raw(ctx, wire, sizeof(wire));
+}
+
+/* A client's window only counts the datagrams in flight. Its oldest one and the one after it
+ * stay unacknowledged here, and every later one is acknowledged with an ACK vector that says
+ * nothing about what lies below its base, until the client sends no new ones. The oldest has
+ * timed out once by then, which leaves it the longer timeout of the two; after that the clock
+ * stands still. */
+static BOOL client_sends_on_past_an_unacknowledged_datagram(TestCtx* ctx, V3Packet* oldest,
+                                                            UINT16* newest)
+{
+	SynInfo syn = WINPR_C_ARRAY_INIT;
+	if (!ctx_start(ctx, TRUE, &syn))
+		return FALSE;
+	/* the test clock takes over from the system clock without going back */
+	g_serverTime = GetTickCount64() * 1000000ULL;
+	rdpudp_set_clock(ctx->udp, server_clock, nullptr);
+	if (!send_syn_ack(ctx, syn.initialSequence, RDPUDP_PROTOCOL_VERSION_3))
+		return FALSE;
+	for (size_t x = 0; (x < 100) && (rdpudp_get_state(ctx->udp) != RDPUDP_STATE_ESTABLISHED); x++)
+	{
+		if (!pump(ctx))
+			return FALSE;
+	}
+	if (rdpudp_get_state(ctx->udp) != RDPUDP_STATE_ESTABLISHED)
+		return FALSE;
+
+	if (!rdpudp_send(ctx->udp, (const BYTE*)"x", 1) || !collect_data(ctx, 1, 1000))
+		return FALSE;
+	/* its first timeout, the resend has a new data sequence number */
+	g_serverTime += 300ULL * 1000000ULL;
+	if (!rdpudp_check(ctx->udp) || !collect_data(ctx, 1, 1000))
+		return FALSE;
+	const V3Packet* sent = first_data(ctx);
+	if (!sent)
+		return FALSE;
+	*oldest = *sent;
+	if (!rdpudp_send(ctx->udp, (const BYTE*)"x", 1) || !collect_data(ctx, 1, 1000))
+		return FALSE;
+	sent = first_data(ctx);
+	if (!sent)
+		return FALSE;
+	*newest = sent->dataSeq;
+
+	for (size_t total = 0; total < 0x10000;)
+	{
+		for (size_t x = 0; x < 60; x++)
+		{
+			if (!rdpudp_send(ctx->udp, (const BYTE*)"x", 1))
+				return FALSE;
+		}
+		if (!pump(ctx) || !drain(ctx, 0))
+			return FALSE;
+		/* nothing, and nothing a little later either: the client has stopped */
+		if ((count_data(ctx) == 0) && !drain(ctx, 20))
+			return FALSE;
+		const size_t count = count_data(ctx);
+		if (count == 0)
+			break;
+		sent = first_data(ctx);
+		if (!sent || (sent->dataSeq != (UINT16)(*newest + 1)) ||
+		    !send_ack_vector(ctx, sent->dataSeq, count))
+			return FALSE;
+		*newest = (UINT16)(*newest + count);
+		total += count;
+	}
+	return TRUE;
+}
+
+/* A server that acknowledged all but the oldest datagram led the client's data sequence numbers
+ * once around the space and back onto that datagram. Acknowledged then, it left sendBase on the
+ * next sequence number with a datagram still in flight, which send_base_advance asserts cannot
+ * happen. The client stops short of half the space ([MS-RDPEUDP2] 3.1.1.1.3) and goes on when the
+ * oldest datagram is acknowledged. */
+static BOOL client_keeps_its_sequence_numbers_within_half_the_space(void)
+{
+	BOOL rc = FALSE;
+	TestCtx ctx = WINPR_C_ARRAY_INIT;
+	V3Packet oldest = WINPR_C_ARRAY_INIT;
+	UINT16 newest = 0;
+	CHECK(client_sends_on_past_an_unacknowledged_datagram(&ctx, &oldest, &newest));
+	CHECK((UINT16)(newest - oldest.dataSeq) < 32767);
+
+	CHECK(send_ack(&ctx, oldest.dataSeq));
+	CHECK(pump(&ctx));
+	CHECK(drain(&ctx, 20));
+	CHECK(rdpudp_get_state(ctx.udp) == RDPUDP_STATE_ESTABLISHED);
+	const V3Packet* sent = first_data(&ctx);
+	CHECK(sent && (sent->dataSeq == (UINT16)(newest + 1)));
+	CHECK(sent->hasAoA && (sent->aoa == (UINT16)(oldest.dataSeq + 1)));
+	rc = TRUE;
+fail:
+	ctx_free(&ctx);
+	return rc;
+}
+
+/* A resend takes a new data sequence number, and at that limit there is no room for one either.
+ * When the second datagram times out the oldest is resent first, before its own timeout, which
+ * moves sendBase on. */
+static BOOL client_resends_its_oldest_datagram_first_at_the_limit(void)
+{
+	BOOL rc = FALSE;
+	TestCtx ctx = WINPR_C_ARRAY_INIT;
+	V3Packet oldest = WINPR_C_ARRAY_INIT;
+	UINT16 newest = 0;
+	CHECK(client_sends_on_past_an_unacknowledged_datagram(&ctx, &oldest, &newest));
+
+	g_serverTime += 300ULL * 1000000ULL;
+	CHECK(rdpudp_check(ctx.udp));
+	CHECK(rdpudp_check(ctx.udp));
+	CHECK(drain(&ctx, 20));
+	CHECK(count_data(&ctx) == 2);
+	const V3Packet* sent = first_data(&ctx);
+	CHECK(sent && (sent->channelSeq == oldest.channelSeq));
+	CHECK(sent->dataSeq == (UINT16)(newest + 1));
+	CHECK(sent->hasAoA && (sent->aoa == (UINT16)(oldest.dataSeq + 1)));
+	rc = TRUE;
+fail:
+	ctx_free(&ctx);
+	return rc;
+}
+
 /* A data packet of ours carries a cumulative ACK when one is pending. While a packet behind the
  * window waits for its ACK vector, that ACK would take the vector's place, and nothing would send
  * the vector until the next standalone ACK. */
@@ -2417,6 +2711,101 @@ fail:
 
 /* ---------------------------------------------------------------------------------------- */
 
+/* [MS-RDPEUDP] 2.2.2.7 / [RFC4340] 11.4.2: version 1/2 ACK vectors run descending from
+ * snSourceAck (newest) down to ackVectorStart (oldest). Verify both encoding of a receive gap
+ * and decoding of a peer ACK vector with a missing sequence. */
+static BOOL v1_ack_vector_is_descending_from_source_ack(void)
+{
+	BOOL rc = FALSE;
+	TestCtx ctx = WINPR_C_ARRAY_INIT;
+	BYTE wire[256] = WINPR_C_ARRAY_INIT;
+	CHECK(ctx_connect_v2(&ctx));
+	g_serverTime = GetTickCount64() * 1000000ULL;
+	rdpudp_set_clock(ctx.udp, server_clock, nullptr);
+	/* Drain the initial handshake ACK */
+	while (server_recv(&ctx, wire, sizeof(wire), 0) > 0)
+		;
+
+	/* Receive 0x1001, drop 0x1002, receive 0x1003 and 0x1004 */
+	CHECK(inject_v1_data(&ctx, 0x1001, (const BYTE*)"a", 1));
+	while (server_recv(&ctx, wire, sizeof(wire), 0) > 0)
+		;
+	CHECK(inject_v1_data(&ctx, 0x1003, (const BYTE*)"c", 1));
+	while (server_recv(&ctx, wire, sizeof(wire), 0) > 0)
+		;
+	CHECK(inject_v1_data(&ctx, 0x1004, (const BYTE*)"d", 1));
+
+	const size_t len = server_recv(&ctx, wire, sizeof(wire), 200);
+	CHECK(len >= 16);
+	{
+		wStream sbuf = WINPR_C_ARRAY_INIT;
+		wStream* s = Stream_StaticConstInit(&sbuf, wire, len);
+		CHECK(Stream_Get_UINT32_BE(s) == 0x1004u); /* snSourceAck */
+		(void)Stream_Get_UINT16_BE(s);
+		const UINT16 flags = Stream_Get_UINT16_BE(s);
+		CHECK((flags & FLAG_ACK) != 0);
+		CHECK(Stream_Get_UINT16_BE(s) == 3u); /* uAckVectorSize */
+		/* Descending from 0x1004: [0x1004..0x1003 RECEIVED (0x01)],
+		 * [0x1002 NOT_YET_RECEIVED (0xC0)], [0x1001 RECEIVED (0x00)] */
+		CHECK(Stream_Get_UINT8(s) == 0x01u);
+		CHECK(Stream_Get_UINT8(s) == 0xC0u);
+		CHECK(Stream_Get_UINT8(s) == 0x00u);
+	}
+
+	/* Verify decoding: send 3 client packets (seq0, seq0+1, seq0+2) and ACK seq0 & seq0+2 while
+	 * marking seq0+1 as NOT_YET_RECEIVED in descending order from seq0+2. */
+	const UINT32 seq0 = rdpudp_get_initial_sequence(ctx.udp) + 1u;
+	CHECK(rdpudp_send(ctx.udp, (const BYTE*)"1", 1));
+	CHECK(rdpudp_send(ctx.udp, (const BYTE*)"2", 1));
+	CHECK(rdpudp_send(ctx.udp, (const BYTE*)"3", 1));
+	while (server_recv(&ctx, wire, sizeof(wire), 0) > 0)
+		;
+
+	BYTE ackPkt[16] = WINPR_C_ARRAY_INIT;
+	wStream abuf = WINPR_C_ARRAY_INIT;
+	wStream* as = Stream_StaticInit(&abuf, ackPkt, sizeof(ackPkt));
+	Stream_Write_UINT32_BE(as, seq0 + 2u); /* snSourceAck */
+	Stream_Write_UINT16_BE(as, 64);        /* uReceiveWindowSize */
+	Stream_Write_UINT16_BE(as, FLAG_ACK);
+	Stream_Write_UINT16_BE(as, 3); /* uAckVectorSize */
+	Stream_Write_UINT8(as, 0x00);  /* seq0+2 RECEIVED */
+	Stream_Write_UINT8(as, 0xC0);  /* seq0+1 NOT_YET_RECEIVED */
+	Stream_Write_UINT8(as, 0x00);  /* seq0   RECEIVED */
+	Stream_Zero(as, 3);            /* pad (2 + 3) to DWORD boundary */
+	CHECK(rdpudp_receive(ctx.udp, ackPkt, Stream_GetPosition(as)));
+
+	/* Advance past v2 RTO (500 ms): only seq0+1 should be retransmitted */
+	g_serverTime += 600ULL * 1000000ULL;
+	CHECK(rdpudp_check(ctx.udp));
+	const size_t rlen = server_recv(&ctx, wire, sizeof(wire), 200);
+	CHECK(rlen >= 20);
+	{
+		wStream sbuf = WINPR_C_ARRAY_INIT;
+		wStream* s = Stream_StaticConstInit(&sbuf, wire, rlen);
+		Stream_Seek(s, 6);
+		const UINT16 flags = Stream_Get_UINT16_BE(s);
+		CHECK((flags & FLAG_DATA) != 0);
+		if (flags & FLAG_ACK)
+		{
+			const UINT16 vecSize = Stream_Get_UINT16_BE(s);
+			const size_t pad = (4u - ((2u + vecSize) % 4u)) % 4u;
+			Stream_Seek(s, vecSize + pad);
+		}
+		if (flags & 0x0100u) /* RDPUDP_FLAG_ACK_OF_ACKS */
+			Stream_Seek(s, 4);
+		(void)Stream_Get_UINT32_BE(s); /* snCoded */
+		const UINT32 snSourceStart = Stream_Get_UINT32_BE(s);
+		CHECK(snSourceStart == seq0 + 1u);
+	}
+	/* No other packet should have been retransmitted */
+	CHECK(server_recv(&ctx, wire, sizeof(wire), 0) == 0);
+
+	rc = TRUE;
+fail:
+	ctx_free(&ctx);
+	return rc;
+}
+
 typedef struct
 {
 	const char* name;
@@ -2430,6 +2819,11 @@ static const TestCase cases[] = {
 	  dummy_packets_are_acknowledged_but_not_delivered },
 	{ "retransmission_is_reordered_back_into_the_stream",
 	  retransmission_is_reordered_back_into_the_stream },
+	{ "chunks_behind_a_gap_are_bounded_in_total_bytes",
+	  chunks_behind_a_gap_are_bounded_in_total_bytes },
+	{ "v2_chunks_behind_a_gap_are_bounded_in_total_bytes",
+	  v2_chunks_behind_a_gap_are_bounded_in_total_bytes },
+	{ "v1_ack_vector_is_descending_from_source_ack", v1_ack_vector_is_descending_from_source_ack },
 	{ "ack_of_acks_advances_the_window_without_touching_the_stream",
 	  ack_of_acks_advances_the_window_without_touching_the_stream },
 	{ "ack_of_acks_on_its_own_is_answered", ack_of_acks_on_its_own_is_answered },
@@ -2441,6 +2835,10 @@ static const TestCase cases[] = {
 	  ack_of_acks_far_past_its_own_packet_keeps_the_chunk },
 	{ "server_backs_off_once_for_many_timeouts", server_backs_off_once_for_many_timeouts },
 	{ "client_resends_at_least_every_two_seconds", client_resends_at_least_every_two_seconds },
+	{ "client_keeps_its_sequence_numbers_within_half_the_space",
+	  client_keeps_its_sequence_numbers_within_half_the_space },
+	{ "client_resends_its_oldest_datagram_first_at_the_limit",
+	  client_resends_its_oldest_datagram_first_at_the_limit },
 	{ "server_limits_buffered_chunks_until_verified",
 	  server_limits_buffered_chunks_until_verified },
 	{ "server_ends_a_silent_connection", server_ends_a_silent_connection },

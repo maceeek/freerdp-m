@@ -21,7 +21,15 @@ scale of libaom. The one set last applies.
 [AV1 on the GPU](av1-gpu.md#rate-control) describes the rate controls.
 
 The values of these options changed with FreeRDP 3.34, which added options of its
-own. Rebuild programs that use them when you update FreeRDP-M.
+own. Rebuild programs that use them when you update FreeRDP-M from an older
+version. FreeRDP 3.35 did not change them.
+
+## Decoding
+
+`freerdp_av1_decompress()` returns a negative value on errors. Since FreeRDP 3.35,
+`freerdp_av1_context_get_last_decode()` tells whether the data gave a picture, and
+which decoder was used: `NVDEC`, `VAAPI` or `dav1d`. FreeRDP-M 3.34 and older
+returned 0 from `freerdp_av1_decompress()` when there was no picture.
 
 ## Encoding in a server
 

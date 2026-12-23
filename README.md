@@ -1,7 +1,7 @@
 # FreeRDP-M
 
 FreeRDP-M is a library for the Remote Desktop Protocol (RDP) with command line
-clients. It is a fork of [FreeRDP](https://github.com/FreeRDP/FreeRDP) 3.34.1
+clients. It is a fork of [FreeRDP](https://github.com/FreeRDP/FreeRDP) 3.35.0
 that encodes and decodes AV1 video with the GPU.
 
 Compared with FreeRDP, it adds:

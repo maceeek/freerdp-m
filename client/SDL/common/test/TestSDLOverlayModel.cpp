@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -229,6 +231,58 @@ static bool overlap(const sdl::overlay::Box& a, const sdl::overlay::Box& b)
 	return (a.x < b.x + b.w) && (b.x < a.x + a.w) && (a.y < b.y + b.h) && (b.y < a.y + a.h);
 }
 
+/* frames, bytes in, bytes out: 30 frames and 125000 bytes (1000 kbit/s) in a second */
+static Reading counters(uint64_t seconds, uint64_t frames, uint64_t rx)
+{
+	Reading r;
+	r.ns = seconds * 1000000000ull;
+	r.values = { frames, rx, 0 };
+	return r;
+}
+
+static int checkAverages()
+{
+	const Names n({ "RDPGFX_FRAMES_DECODED", "NETWORK_BYTES_RECEIVED", "NETWORK_BYTES_SENT" });
+	sdl::overlay::History h;
+	CHECK(sdl::overlay::averageRows(n, h).empty());
+
+	h.add(counters(0, 0, 0));
+	auto rows = sdl::overlay::averageRows(n, h);
+	EXPECT(find(rows, "Frames"), "1 s – · 5 s – · 1 min – · 5 min – /s");
+
+	uint64_t frames = 0;
+	uint64_t rx = 0;
+	for (uint64_t t = 1; t <= 6; t++)
+		h.add(counters(t, frames += 30, rx += 125000));
+	rows = sdl::overlay::averageRows(n, h);
+	EXPECT(find(rows, "Frames"), "1 s 30.0 · 5 s 30.0 · 1 min – · 5 min – /s");
+	EXPECT(find(rows, "Network in"), "1 s 1000 · 5 s 1000 · 1 min – · 5 min – kbit/s");
+	EXPECT(find(rows, "Network out"), "1 s 0 · 5 s 0 · 1 min – · 5 min – kbit/s");
+
+	/* five minutes at 30 frames a second, then five seconds at 60 */
+	for (uint64_t t = 7; t <= 300; t++)
+		h.add(counters(t, frames += 30, rx += 125000));
+	for (uint64_t t = 301; t <= 305; t++)
+		h.add(counters(t, frames += 60, rx += 125000));
+	rows = sdl::overlay::averageRows(n, h);
+	/* 1 min: (55 * 30 + 5 * 60) / 60, 5 min: (295 * 30 + 5 * 60) / 300 */
+	EXPECT(find(rows, "Frames"), "1 s 60.0 · 5 s 60.0 · 1 min 32.5 · 5 min 30.5 /s");
+	/* five minutes and the base reading before them, no more */
+	CHECK(h.size() == 301);
+
+	/* a counter that went down is a new connection: no window reaches over it */
+	h.add(counters(306, 10, 0));
+	rows = sdl::overlay::averageRows(n, h);
+	EXPECT(find(rows, "Frames"), "1 s – · 5 s – · 1 min – · 5 min – /s");
+
+	/* a reading that is not newer starts over */
+	h.add(counters(306, 20, 0));
+	CHECK(h.size() == 1);
+	h.clear();
+	CHECK(!h.latest());
+	return 0;
+}
+
 static int checkLayout()
 {
 	/* both fit side by side: the right part at the top right */
@@ -271,10 +325,62 @@ static int checkLayout()
 	return 0;
 }
 
+static bool whole(float v)
+{
+	return std::fabs(v - std::round(v)) < 0.001F;
+}
+
+static bool same(float a, float b)
+{
+	return std::fabs(a - b) < 0.001F;
+}
+
+static int checkNotification()
+{
+	/* no panels: in the middle, on whole pixels */
+	const sdl::overlay::Layout none;
+	auto n = sdl::overlay::notification(301, 61, 1280, 801, none, 12);
+	CHECK(whole(n.x));
+	CHECK(whole(n.y));
+	CHECK(n.x >= 489);
+	CHECK(n.x <= 490);
+	CHECK(n.y >= 370);
+	CHECK(n.y <= 371);
+
+	/* the stats shown and room enough: the middle is free, it stays there */
+	auto l = sdl::overlay::layout(400, 100, 300, 200, 1280, 12);
+	n = sdl::overlay::notification(300, 60, 1280, 800, l, 12);
+	CHECK(same(n.y, 370));
+
+	/* a short window where the middle is under a panel: it goes under the panels */
+	l = sdl::overlay::layout(590, 110, 480, 200, 1000, 12);
+	n = sdl::overlay::notification(300, 60, 1000, 600, l, 12);
+	CHECK(same(n.y, 12 + 110 + 12 + 200 + 12));
+
+	/* whenever there is room under the panels, it covers none of them */
+	for (int w = 300; w <= 3000; w += 11)
+	{
+		for (int h = 100; h <= 2000; h += 13)
+		{
+			const auto width = static_cast<float>(w);
+			const auto height = static_cast<float>(h);
+			l = sdl::overlay::layout(590, 110, 480, 200, width, 12);
+			const float bottom = std::max(l.left.y + l.left.h, l.right.y + l.right.h);
+			n = sdl::overlay::notification(280, 60, width, height, l, 12);
+			if ((bottom + 12 + 60 <= height) && (overlap(n, l.left) || overlap(n, l.right)))
+			{
+				(void)fprintf(stderr, "notification over a panel at %dx%d\n", w, h);
+				return __LINE__;
+			}
+		}
+	}
+	return 0;
+}
+
 int TestSDLOverlayModel([[maybe_unused]] int argc, [[maybe_unused]] char* argv[])
 {
-	for (auto* check :
-	     { checkNames, checkRates, checkLabels, checkNetwork, checkClient, checkLayout })
+	for (auto* check : { checkNames, checkRates, checkLabels, checkNetwork, checkClient,
+	                     checkAverages, checkLayout, checkNotification })
 	{
 		const int rc = check();
 		if (rc != 0)

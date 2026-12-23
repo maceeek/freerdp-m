@@ -142,6 +142,22 @@ static void tls_print_new_certificate_warn(rdpCertificateStore* store, const cha
 static void tls_print_certificate_error(rdpCertificateStore* store, rdpCertificateData* stored_data,
                                         const char* hostname, UINT16 port, const char* fingerprint);
 
+WINPR_ATTR_NODISCARD
+static const char* tls_cert_policy_type(const rdpSettings* settings)
+{
+	WINPR_ASSERT(settings);
+	const char* type = "";
+	if (freerdp_settings_get_bool(settings, FreeRDP_AutoAcceptCertificate))
+		type = "tofu (auto-accept)";
+
+	if (freerdp_settings_get_bool(settings, FreeRDP_AutoDenyCertificate))
+		type = "strict (auto-deny)";
+
+	if (freerdp_settings_get_bool(settings, FreeRDP_IgnoreCertificate))
+		type = "ignore (no check)";
+	return type;
+}
+
 static void free_tls_public_key(rdpTls* tls)
 {
 	WINPR_ASSERT(tls);
@@ -311,7 +327,11 @@ static int bio_rdp_tls_read(BIO* bio, char* buf, int size)
 
 	EnterCriticalSection(&tls->lock);
 	BIO_clear_flags(bio, BIO_FLAGS_WRITE | BIO_FLAGS_READ | BIO_FLAGS_IO_SPECIAL);
+	/* OpenSSL answers what it reads on its own (a TLS 1.3 KeyUpdate response, an alert) and goes
+	 * on reading: no writer waits for that output, so the BIO that buffers it has to bound it. */
+	(void)BIO_set_replying(SSL_get_wbio(tls->ssl), TRUE);
 	status = SSL_read(tls->ssl, buf, size);
+	(void)BIO_set_replying(SSL_get_wbio(tls->ssl), FALSE);
 	error = SSL_get_error(tls->ssl, status);
 #ifdef WITH_TLS_DATA_LIMIT
 	if (status > 0)
@@ -928,8 +948,16 @@ static BOOL tls_prepare(rdpTls* tls, BIO* underlying, SSL_METHOD* method, int op
 	}
 
 	SSL_CTX_set_mode(tls->ctx, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | SSL_MODE_ENABLE_PARTIAL_WRITE);
+	/* The transport only checks the abort event and its timeouts between two reads, so SSL_read
+	 * must return after a record without application data (KeyUpdate, NewSessionTicket,
+	 * HelloRequest, ...) instead of continuing with the next one for as long as the peer keeps
+	 * sending them. OpenSSL only does that with SSL_MODE_AUTO_RETRY cleared (set by default since
+	 * 1.1.1) and only once its read buffer is empty. With read ahead the peer controls how that
+	 * buffer is filled and buffered records are hidden from the socket event, so read record by
+	 * record. */
+	SSL_CTX_clear_mode(tls->ctx, SSL_MODE_AUTO_RETRY);
 	SSL_CTX_set_options(tls->ctx, WINPR_ASSERTING_INT_CAST(uint64_t, options));
-	SSL_CTX_set_read_ahead(tls->ctx, 1);
+	SSL_CTX_set_read_ahead(tls->ctx, 0);
 #if OPENSSL_VERSION_NUMBER >= 0x10100000L || defined(LIBRESSL_VERSION_NUMBER)
 	UINT16 version = freerdp_settings_get_uint16(settings, FreeRDP_TLSMinVersion);
 	if (!SSL_CTX_set_min_proto_version(tls->ctx, version))
@@ -1491,7 +1519,8 @@ static BOOL is_accepted(rdpTls* tls, const rdpCertificate* cert)
 	FreeRDP_Settings_Keys_String keyAccepted = FreeRDP_AcceptedCert;
 	FreeRDP_Settings_Keys_UInt32 keyLength = FreeRDP_AcceptedCertLength;
 
-	if (!tls->isHttpRequest)
+	// Never compare HTTP requests against RDP certificates that might already have been accepted
+	if (tls->isHttpRequest)
 		return FALSE;
 
 	if (tls->isGatewayTransport)
@@ -1954,19 +1983,9 @@ int tls_verify_certificate(rdpTls* tls, const rdpCertificate* cert, const char* 
 					tls_print_certificate_name_mismatch_error(cert, hostname, port);
 
 				{
-					const char* type = "";
-					if (freerdp_settings_get_bool(settings, FreeRDP_AutoAcceptCertificate))
-						type = "tofo (auto-accept)";
-
-					if (freerdp_settings_get_bool(settings, FreeRDP_AutoDenyCertificate))
-						type = "strict (auto-deny)";
-
-					if (freerdp_settings_get_bool(settings, FreeRDP_IgnoreCertificate))
-						type = "ignore (no check)";
-
 					char* efp = freerdp_certificate_get_fingerprint(cert);
-					tls_print_new_certificate_warn(tls->certificate_store, hostname, port, type,
-					                               efp);
+					tls_print_certificate_error(tls->certificate_store, certificate_data, hostname,
+					                            port, efp);
 					free(efp);
 				}
 
@@ -2037,8 +2056,9 @@ int tls_verify_certificate(rdpTls* tls, const rdpCertificate* cert, const char* 
 				 * to use it */
 				{
 					char* efp = freerdp_certificate_get_fingerprint(cert);
-					tls_print_certificate_error(tls->certificate_store, stored_data, hostname, port,
-					                            efp);
+					const char* type = tls_cert_policy_type(settings);
+					tls_print_new_certificate_warn(tls->certificate_store, hostname, port, type,
+					                               efp);
 					free(efp);
 				}
 

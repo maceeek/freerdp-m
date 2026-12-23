@@ -504,6 +504,24 @@ namespace sdl::utils
 		return isVideoDriver("x11");
 	}
 
+	bool isTilingCompositor()
+	{
+		/* XDG_CURRENT_DESKTOP can be a colon-separated list (e.g. "sway:wlroots"). */
+		for (const char* name : { "XDG_SESSION_DESKTOP", "XDG_CURRENT_DESKTOP" })
+		{
+			const char* value = SDL_getenv(name);
+			if (!value)
+				continue;
+			for (const char* desktop :
+			     { "sway", "Sway", "Hyprland", "hyprland", "river", "wlroots" })
+			{
+				if (strstr(value, desktop))
+					return true;
+			}
+		}
+		return false;
+	}
+
 	bool isWindowsDriver()
 	{
 		return isVideoDriver("windows");
@@ -575,6 +593,7 @@ namespace sdl::error
 	static const struct sdl_exitCode_map_t sdl_exitCode_map[] = {
 		ENTRY(FREERDP_ERROR_SUCCESS, SUCCESS), ENTRY(ERRINFO_RPC_INITIATED_DISCONNECT, DISCONNECT),
 		ENTRY(ERRINFO_RPC_INITIATED_LOGOFF, LOGOFF), ENTRY(ERRINFO_IDLE_TIMEOUT, IDLE_TIMEOUT),
+		ENTRY(ERRINFO_IDLE_SESSION_LIMIT, IDLE_TIMEOUT),
 		ENTRY(ERRINFO_LOGON_TIMEOUT, LOGON_TIMEOUT),
 		ENTRY(ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION, CONN_REPLACED),
 		ENTRY(ERRINFO_OUT_OF_MEMORY, OUT_OF_MEMORY),

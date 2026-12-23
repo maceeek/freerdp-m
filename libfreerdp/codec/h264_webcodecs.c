@@ -26,10 +26,12 @@
  * h264.c converts them and combines the AVC444 main and auxiliary pictures as it does for
  * every other backend.
  *
- * Browsers return I420 or NV12 for 4:2:0 and I444 for 4:4:4, which are copied as they are.
- * Some (Firefox) return RGB frames instead, converted with the colour description of the
- * stream; h264_webcodecs.js turns those back into full resolution Y'CbCr planes, see
- * h264_wc_copy. The chroma planes are therefore always allocated at full resolution.
+ * VideoDecoder has no output format to configure, the browser picks it. I420 and I444
+ * frames are copied into the planes as they are, and so is NV12 (hardware decoders): its
+ * interleaved chroma goes to the U plane. Some browsers (Firefox) return RGB frames instead,
+ * converted with the colour description of the stream; h264_webcodecs.js turns those back into full
+ * resolution Y'CbCr planes, see h264_wc_copy. The chroma planes are therefore always allocated at
+ * full resolution.
  */
 
 #include <freerdp/config.h>
@@ -49,6 +51,7 @@
 
 #define H264_WC_NEEDS_BUFFER 2 /* picture decoded but larger than the planes */
 #define H264_WC_YUV444 3       /* picture copied as full resolution 4:4:4 planes */
+#define H264_WC_NV12 4         /* picture copied as NV12, the U plane holds the U/V pairs */
 
 typedef struct
 {
@@ -78,8 +81,8 @@ typedef struct
 	UINT32 maxWidth;
 	UINT32 maxHeight;
 	UINT32 dim[2]; /* decoded width and height */
-	int rc;        /* 1: 4:2:0 picture copied, 3: 4:4:4 picture copied, 0: no picture, 2: planes too
-	                * small, <0: error */
+	int rc;        /* 1: 4:2:0 picture copied, 3: 4:4:4 picture copied, 4: NV12 picture copied,
+	                * 0: no picture, 2: planes too small, <0: error */
 } h264_wc_job;
 
 /* in h264_webcodecs.js */
@@ -379,6 +382,9 @@ static int webcodecs_decompress(H264_CONTEXT* WINPR_RESTRICT h264,
 	H264_CONTEXT_WEBCODECS* sys = h264->pSystemData;
 	WINPR_ASSERT(sys);
 
+	/* the planes of the last picture are written again below */
+	h264_clear_decoded(h264);
+
 	if (emscripten_is_main_browser_thread())
 		return -1; /* the main thread cannot block for its own asynchronous decode */
 
@@ -453,18 +459,19 @@ static int webcodecs_decompress(H264_CONTEXT* WINPR_RESTRICT h264,
 	if (rc < 0)
 		WLog_Print(h264->log, WLOG_WARN, "WebCodecs %s decode failed (%d)",
 		           sys->hevc ? "HEVC" : "H.264", rc);
-	if ((rc != 1) && (rc != H264_WC_YUV444))
+	if ((rc != 1) && (rc != H264_WC_YUV444) && (rc != H264_WC_NV12))
 		goto fail;
-	h264->yuv444 = (rc == H264_WC_YUV444);
-	rc = 1;
 
-	for (size_t x = 0; x < 3; x++)
+	if (rc == H264_WC_NV12)
+		h264_set_decoded_nv12(h264, sys->plane[0], sys->stride[0], sys->plane[1], sys->stride[1],
+		                      job.dim[0], job.dim[1]);
+	else
 	{
-		h264->pYUVData[x] = sys->plane[x];
-		h264->iStride[x] = sys->stride[x];
+		h264_set_decoded_i420(h264, sys->plane, sys->stride, job.dim[0], job.dim[1]);
+		/* the planes hold a full resolution 4:4:4 picture instead, see yuv444_planes_decode */
+		h264->yuv444 = (rc == H264_WC_YUV444);
 	}
-	h264->YUVWidth = job.dim[0];
-	h264->YUVHeight = job.dim[1];
+	rc = 1;
 fail:
 	free(combined);
 	return rc;
@@ -482,8 +489,8 @@ static void webcodecs_uninit(H264_CONTEXT* h264)
 		                            emscripten_main_runtime_thread_id(), main_close, &sys->handle);
 	else if (sys->handle > 0)
 		main_close(&sys->handle);
-	for (size_t x = 0; x < 3; x++)
-		h264->pYUVData[x] = nullptr;
+	/* the published planes are freed below */
+	h264_clear_decoded(h264);
 	winpr_aligned_free(sys->yuv);
 	free(sys->params);
 	free(sys);
