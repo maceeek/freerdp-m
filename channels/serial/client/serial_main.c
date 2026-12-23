@@ -45,9 +45,15 @@
 
 #define MAX_IRP_THREADS 5
 
+/* Upper limit for the buffer of a single read or device control request.
+ * The length sent by the server is only the maximum it accepts, a response may
+ * always be shorter. */
+#define SERIAL_MAX_BUFFER_LENGTH (64u * 1024u)
+
 typedef struct
 {
 	DEVICE device;
+	char* name;
 	BOOL permissive;
 	SERIAL_DRIVER_ID ServerSerialDriverId;
 	HANDLE hComm;
@@ -226,16 +232,28 @@ static UINT serial_process_irp_close(SERIAL_DEVICE* serial, IRP* irp)
 
 	Stream_Seek(irp->input, 32); /* Padding (32 bytes) */
 
-	if (!serial->hComm)
+	/* IRP threads are only started with the IrpThreads list locked (see create_irp_thread).
+	 * Terminate the running ones and reset the handle under that lock, so a thread started
+	 * afterwards can not pick up a handle that is about to be closed. */
+	ListDictionary_Lock(serial->IrpThreads);
+
+	HANDLE hComm = serial->hComm;
+	if (hComm)
+	{
+		close_terminated_irp_thread_handles(serial, TRUE);
+		serial->hComm = nullptr;
+	}
+
+	ListDictionary_Unlock(serial->IrpThreads);
+
+	if (!hComm)
 	{
 		WLog_Print(serial->log, WLOG_ERROR, "serial device %s is not open, aborting close",
 		           serial->device.name);
 		return ERROR_INVALID_DATA;
 	}
 
-	close_terminated_irp_thread_handles(serial, TRUE);
-
-	if (!CloseHandle(serial->hComm))
+	if (!CloseHandle(hComm))
 	{
 		WLog_Print(serial->log, WLOG_WARN, "CloseHandle failure: %s (%" PRIu32 ") closed.",
 		           serial->device.name, irp->device->id);
@@ -247,7 +265,6 @@ static UINT serial_process_irp_close(SERIAL_DEVICE* serial, IRP* irp)
 	           serial->device.name, irp->device->id, irp->FileId);
 	irp->IoStatus = STATUS_SUCCESS;
 error_handle:
-	serial->hComm = nullptr;
 	Stream_Zero(irp->output, 5); /* Padding (5 bytes) */
 	return CHANNEL_RC_OK;
 }
@@ -282,6 +299,9 @@ static UINT serial_process_irp_read(SERIAL_DEVICE* serial, IRP* irp)
 		           serial->device.name);
 		return ERROR_INVALID_DATA;
 	}
+
+	if (Length > SERIAL_MAX_BUFFER_LENGTH)
+		Length = SERIAL_MAX_BUFFER_LENGTH;
 
 	BYTE* buffer = (BYTE*)calloc(Length, sizeof(BYTE));
 
@@ -407,8 +427,7 @@ static UINT serial_process_irp_device_control(SERIAL_DEVICE* serial, IRP* irp)
 	if (!Stream_CheckAndLogRequiredLengthWLog(serial->log, irp->input, 32))
 		return ERROR_INVALID_DATA;
 
-	const UINT32 OutputBufferLength =
-	    Stream_Get_UINT32(irp->input); /* OutputBufferLength (4 bytes) */
+	UINT32 OutputBufferLength = Stream_Get_UINT32(irp->input); /* OutputBufferLength (4 bytes) */
 	const UINT32 InputBufferLength =
 	    Stream_Get_UINT32(irp->input);                          /* InputBufferLength (4 bytes) */
 	const UINT32 IoControlCode = Stream_Get_UINT32(irp->input); /* IoControlCode (4 bytes) */
@@ -431,6 +450,9 @@ static UINT serial_process_irp_device_control(SERIAL_DEVICE* serial, IRP* irp)
 	WLog_Print(serial->log, WLOG_DEBUG,
 	           "CommDeviceIoControl: CompletionId=%" PRIu32 ", IoControlCode=[0x%" PRIX32 "] %s",
 	           irp->CompletionId, IoControlCode, _comm_serial_ioctl_name(IoControlCode));
+
+	if (OutputBufferLength > SERIAL_MAX_BUFFER_LENGTH)
+		OutputBufferLength = SERIAL_MAX_BUFFER_LENGTH;
 
 	BYTE* OutputBuffer = nullptr;
 	if (OutputBufferLength > 0)
@@ -747,22 +769,14 @@ static void create_irp_thread(SERIAL_DEVICE* serial, IRP* irp)
 	}
 
 	{
+		/* irp is owned by the thread once resumed */
+		const BOOL isClose = irp->MajorFunction == IRP_MJ_CLOSE;
 		const BOOL added = ListDictionary_Add(serial->IrpThreads, (void*)key, irpThread);
 
 		/* Start the thread before the list is unlocked: IRP_MJ_CLOSE terminates and closes every
 		 * thread it finds in the list, which must not happen to a thread not yet started. */
 		if (added)
-		{
-			/* irp is owned by the thread once resumed */
-			const BOOL isClose = irp->MajorFunction == IRP_MJ_CLOSE;
-
 			ResumeThread(irpThread);
-
-			/* The close request waits for all other IRP threads and then invalidates the device
-			 * handle, do not start any other request meanwhile. */
-			if (isClose)
-				(void)WaitForSingleObject(irpThread, INFINITE);
-		}
 		ListDictionary_Unlock(serial->IrpThreads);
 
 		if (!added)
@@ -770,6 +784,13 @@ static void create_irp_thread(SERIAL_DEVICE* serial, IRP* irp)
 			WLog_Print(serial->log, WLOG_ERROR, "ListDictionary_Add failed!");
 			goto error_handle;
 		}
+
+		/* The close request waits for all other IRP threads and then invalidates the device
+		 * handle, do not start any other request meanwhile.
+		 * NB: wait with the list unlocked, the close thread locks it itself. Its handle stays
+		 * valid meanwhile: it skips its own entry and only this thread removes terminated ones. */
+		if (isClose)
+			(void)WaitForSingleObject(irpThread, INFINITE);
 	}
 
 	return;
@@ -887,6 +908,7 @@ static UINT serial_free(DEVICE* device)
 	Stream_Free(serial->device.data, TRUE);
 	MessageQueue_Free(serial->MainIrpQueue);
 	ListDictionary_Free(serial->IrpThreads);
+	free(serial->name);
 	free(serial);
 	return CHANNEL_RC_OK;
 }
@@ -973,10 +995,20 @@ FREERDP_ENTRY_POINT(
 
 		serial->log = log;
 		serial->device.type = RDPDR_DTYP_SERIAL;
-		serial->device.name = name;
 		serial->device.IRPRequest = serial_irp_request;
 		serial->device.Free = serial_free;
 		serial->rdpcontext = pEntryPoints->rdpcontext;
+
+		/* pEntryPoints->device is owned by the caller and may be freed once this function
+		 * returns, so do not keep references to its strings. */
+		serial->name = _strdup(name);
+		if (!serial->name)
+		{
+			WLog_Print(serial->log, WLOG_ERROR, "_strdup failed!");
+			error = CHANNEL_RC_NO_MEMORY;
+			goto error_out;
+		}
+		serial->device.name = serial->name;
 		len = strlen(name);
 		serial->device.data = Stream_New(nullptr, len + 1);
 

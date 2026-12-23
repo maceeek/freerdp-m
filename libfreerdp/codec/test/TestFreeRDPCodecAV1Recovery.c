@@ -18,6 +18,18 @@ static const BYTE interframe[] = {
 	0x00, 0x00, 0x00, 0x90, 0x00, 0x08, 0x00, 0x99, 0x23, 0xa8, 0x08, 0x39,
 };
 
+/* Whether the data gave a picture, freerdp_av1_decompress() itself only tells failures */
+static BOOL decode(FREERDP_AV1_CONTEXT* decoder, const BYTE* data, UINT32 size, BYTE* pixels)
+{
+	const RECTANGLE_16 rect = { 0, 0, 256, 256 };
+	FREERDP_DECODE_RESULT result = WINPR_C_ARRAY_INIT;
+	const INT32 rc = freerdp_av1_decompress(decoder, data, size, pixels, PIXEL_FORMAT_BGRX32,
+	                                        256 * 4, 256, 256, &rect, 1);
+	if (!freerdp_av1_context_get_last_decode(decoder, &result))
+		return FALSE;
+	return (rc >= 0) && (result.status == FREERDP_DECODE_PICTURE);
+}
+
 static BOOL testRecovery(const char* backend)
 {
 	BOOL success = FALSE;
@@ -25,24 +37,19 @@ static BOOL testRecovery(const char* backend)
 	FREERDP_AV1_CONTEXT* decoder = freerdp_av1_context_new(FALSE);
 	SetEnvironmentVariableA("FREERDP_AV1_HWACCEL", nullptr);
 	BYTE* pixels = calloc(256 * 256, 4);
-	const RECTANGLE_16 rect = { 0, 0, 256, 256 };
 	if (!decoder || !pixels || !freerdp_av1_context_reset(decoder, 256, 256))
 		goto out;
 	const UINT32 hardware =
 	    freerdp_av1_context_get_option(decoder, FREERDP_AV1_CONTEXT_OPTION_HARDWARE);
 	/* A surface reset can leave an old inter frame in flight. It must not
 	 * permanently blacklist a working hardware decoder. */
-	const INT32 initial = freerdp_av1_decompress(decoder, interframe, sizeof(interframe), pixels,
-	                                             PIXEL_FORMAT_BGRX32, 256 * 4, 256, 256, &rect, 1);
-	if (initial > 0)
+	if (decode(decoder, interframe, sizeof(interframe), pixels))
 		goto out;
 	if (freerdp_av1_context_get_option(decoder, FREERDP_AV1_CONTEXT_OPTION_HARDWARE) != hardware)
 		goto out;
-	if (freerdp_av1_decompress(decoder, keyframe, sizeof(keyframe), pixels, PIXEL_FORMAT_BGRX32,
-	                           256 * 4, 256, 256, &rect, 1) <= 0)
+	if (!decode(decoder, keyframe, sizeof(keyframe), pixels))
 		goto out;
-	if (freerdp_av1_decompress(decoder, interframe, sizeof(interframe), pixels, PIXEL_FORMAT_BGRX32,
-	                           256 * 4, 256, 256, &rect, 1) <= 0)
+	if (!decode(decoder, interframe, sizeof(interframe), pixels))
 		goto out;
 	BYTE r = 0, g = 0, b = 0;
 	FreeRDPSplitColor(FreeRDPReadColor(pixels, PIXEL_FORMAT_BGRX32), PIXEL_FORMAT_BGRX32, &r, &g,

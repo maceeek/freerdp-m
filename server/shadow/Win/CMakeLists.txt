@@ -17,9 +17,13 @@ set(SRCS
     win_shadow.h
     win_shadow_cliprdr.c
     win_shadow_cliprdr.h
+    win_shadow_cliprdr_backing.c
+    win_shadow_cliprdr_backing.h
+    win_shadow_cliprdr_range.h
     win_wasapi.c
     win_wasapi.h
     win_wds.h
+    win_wds_port.h
 )
 if(WITH_SHADOW_WIN_DXGI)
   add_compile_definitions(WITH_DXGI_1_2)

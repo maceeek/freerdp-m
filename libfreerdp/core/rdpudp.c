@@ -106,6 +106,16 @@ typedef enum WINPR_C23_ENUM_TYPE(uint8_t)
  * can exceed MTU by 28 bytes. */
 #define RDPUDP_MAX_CHUNK 2048
 
+/* Total bytes chunks buffered behind a gap may occupy in the receive slots. Received
+ * datagrams are not bounded by the MTU - Windows servers send chunks larger than the
+ * negotiated MTU during the TLS handshake, and the spec gives no real upper bound - so
+ * a per-chunk limit cannot be derived from it. Bounding the total instead caps receive
+ * buffering at window × MTU (~38 MiB) no matter the datagram sizes, while chunks of any
+ * size are still delivered as long as little is buffered. Chunks that would exceed the
+ * budget are dropped as if lost: they are not acknowledged, so the peer sends them again,
+ * by which time the gap that caused the buffering may have closed. */
+#define RDPUDP_RECEIVE_BUDGET ((size_t)RDPUDP_RECEIVE_REACH * RDPUDP_MTU)
+
 /* Server: number of chunks buffered past a gap until rdpudp_set_peer_verified(). This
  * bounds the number of chunks a sender who knows the cookie hash but is not yet
  * proven can make the server buffer. Since the client only sends the TLS handshake
@@ -279,9 +289,12 @@ typedef enum WINPR_C23_ENUM_TYPE(uint8_t)
  * Windows moves at most ~2500 per second. */
 #define RDPUDP2_STALE_AOA_REACH 16384
 
-/* Server: Limits the distance between the newest data sequence number and the oldest one in
+/* Limits the distance between the newest data sequence number and the oldest one in
  * flight, including resends. [MS-RDPEUDP2] 3.1.1.1.3 limits the active range to 32767, as
- * exceeding half the space causes serial arithmetic to treat AckOfAcks as a number ahead. */
+ * exceeding half the space causes serial arithmetic to treat AckOfAcks as a number ahead.
+ * A client stops sending new data here as well (span_has_room): its window only counts the
+ * datagrams in flight, and a server that acknowledges all but the oldest one would lead the
+ * sequence numbers once around the space, back onto that datagram (see send_base_advance). */
 #define RDPUDP2_MAX_RESEND_SPAN (RDPUDP_RECEIVE_REACH - 1)
 
 /* [MS-RDPEUDP2] 3.1.5.1.3: the peer resends a lost chunk under a new data sequence number, and
@@ -410,6 +423,7 @@ struct rdp_udp
 	BOOL receivedData;
 	rdpudp_slot slots[RDPUDP_RECEIVE_SLOTS];
 	size_t buffered;
+	size_t bufferedBytes; /* total bytes held in the slots, bounded by RDPUDP_RECEIVE_BUDGET */
 	UINT64 lastDelivery;
 	UINT64 bufferingSince;
 
@@ -1230,9 +1244,10 @@ static BOOL v3_send_data(rdpUdp* udp, const rdpudp_pending* p)
 /* [MS-RDPEUDP] version 1 and 2 encoding                                                      */
 /* ------------------------------------------------------------------------------------------ */
 
-/* Writes an RDPUDP_ACK_VECTOR_HEADER covering the peer's packets up to the highest one seen,
- * using at most room bytes. Windows encodes a run of n datagrams as n - 1 in an element, so a run
- * holds 1 to 64 datagrams; before the peer's first data packet the vector is empty. */
+/* Writes an RDPUDP_ACK_VECTOR_HEADER covering the peer's packets in descending order from
+ * snSourceAck (recvHighest) down to ackVectorStart ([MS-RDPEUDP] 2.2.2.7 / [RFC4340] 11.4.2).
+ * Windows encodes a run of n datagrams as n - 1 in an element, so a run holds 1 to 64 datagrams;
+ * before the peer's first data packet the vector is empty. */
 static void v1_write_ack_vector(const rdpUdp* udp, wStream* s, size_t room)
 {
 	WINPR_ASSERT(udp);
@@ -1256,7 +1271,7 @@ static void v1_write_ack_vector(const rdpUdp* udp, wStream* s, size_t room)
 	BYTE state = 0xFF;
 	BYTE run = 0;
 
-	UINT32 seq = low;
+	UINT32 seq = highest;
 	while (TRUE)
 	{
 		BYTE current = DATAGRAM_RECEIVED;
@@ -1280,22 +1295,21 @@ static void v1_write_ack_vector(const rdpUdp* udp, wStream* s, size_t room)
 		}
 		run++;
 
-		if (seq == highest)
+		if (seq == low)
 			break;
-		seq++;
+		seq--;
 	}
 	if ((run > 0) && (count < ARRAYSIZE(elements)))
 		elements[count++] = WINPR_ASSERTING_INT_CAST(BYTE, (state << 6) | (run - 1));
 
-	/* Too long to fit: keep the newest part, the older part has been reported before. */
-	size_t skip = 0;
-	while ((2 + (count - skip) + 3) > room && (skip < count))
-		skip++;
-	count -= skip;
+	/* Too long to fit: truncate the oldest tail while keeping the newest entries starting at
+	 * snSourceAck. */
+	while ((count > 0) && ((2 + count + ((4 - ((2 + count) % 4)) % 4)) > room))
+		count--;
 
 	const UINT16 vectorSize = WINPR_ASSERTING_INT_CAST(UINT16, count);
 	Stream_Write_UINT16_BE(s, vectorSize);       /* uAckVectorSize */
-	Stream_Write(s, &elements[skip], count);     /* AckVector */
+	Stream_Write(s, elements, count);            /* AckVector */
 	Stream_Zero(s, (4 - ((2 + count) % 4)) % 4); /* pad to a DWORD boundary */
 }
 
@@ -1498,8 +1512,9 @@ static BOOL send_chunk_now(rdpUdp* udp, BYTE* data, size_t length)
 	return rdpudp_transmit(udp, p);
 }
 
-/* Check if another datagram can be sent without exceeding RDPUDP2_MAX_SPAN from the
- * oldest unacked packet, and without taking the index entry of one still in flight. */
+/* Check if another datagram can be sent without exceeding RDPUDP2_MAX_SPAN (a client:
+ * RDPUDP2_MAX_RESEND_SPAN) from the oldest unacked packet, and without taking the index entry
+ * of one still in flight. Versions 1 and 2 have 32 bit numbers, the index entry bounds them. */
 WINPR_ATTR_NODISCARD
 static BOOL span_has_room(const rdpUdp* udp)
 {
@@ -1508,10 +1523,11 @@ static BOOL span_has_room(const rdpUdp* udp)
 		return TRUE;
 	if (udp->pendingIndex[next_send_seq(udp) & 0xFFFF] != 0)
 		return FALSE;
-	if (!udp->server)
+	if (udp->version != RDPUDP_PROTOCOL_VERSION_3)
 		return TRUE;
 	const UINT16 base = WINPR_ASSERTING_INT_CAST(UINT16, sender_base(udp));
-	return seq16_diff(WINPR_ASSERTING_INT_CAST(UINT16, udp->nextCoded), base) < RDPUDP2_MAX_SPAN;
+	const UINT16 limit = udp->server ? RDPUDP2_MAX_SPAN : RDPUDP2_MAX_RESEND_SPAN;
+	return seq16_diff(WINPR_ASSERTING_INT_CAST(UINT16, udp->nextCoded), base) < limit;
 }
 
 WINPR_ATTR_NODISCARD
@@ -1902,6 +1918,7 @@ static BOOL store_slot(rdpUdp* udp, UINT32 seq, const BYTE* data, size_t length)
 	{
 		if (slot->seq == seq)
 			return TRUE; /* duplicate */
+		udp->bufferedBytes -= slot->length;
 		slot_clear(slot);
 		udp->buffered--;
 	}
@@ -1915,6 +1932,7 @@ static BOOL store_slot(rdpUdp* udp, UINT32 seq, const BYTE* data, size_t length)
 		memcpy(slot->data, data, length);
 	}
 	slot->length = length;
+	udp->bufferedBytes += length;
 	slot->seq = seq;
 	slot->present = TRUE;
 	if (udp->buffered++ == 0)
@@ -1952,9 +1970,23 @@ static BOOL v1_receive_source(rdpUdp* udp, UINT32 seq, const BYTE* data, size_t 
 	if (seq32_after(seq, udp->recvHighest))
 		udp->recvHighest = seq;
 
+	/* Chunks behind a gap are bounded by the receive budget in total bytes, as the MTU
+	 * does not bound the size of received datagrams. Beyond the budget a chunk is dropped
+	 * as if lost: the ACK vector is built from the slots, so it is reported missing and
+	 * sent again. The chunk next in line is exempt - it is handed up in the same pass,
+	 * and delivering it is what drains the slots again. */
+	if ((seq != udp->recvNext) && (udp->bufferedBytes + length > RDPUDP_RECEIVE_BUDGET))
+		return TRUE;
+
+	const BOOL hadGap = (udp->buffered > 0);
 	if (!store_slot(udp, seq, data, length))
 		return FALSE;
+	if (!hadGap && (seq != udp->recvNext))
+		WLog_Print(udp->log, WLOG_TRACE,
+		           "RDP-UDP v1 gap opened: waiting for 0x%08" PRIx32 ", got 0x%08" PRIx32,
+		           udp->recvNext, seq);
 
+	size_t delivered = 0;
 	while (TRUE)
 	{
 		rdpudp_slot* slot = &udp->slots[udp->recvNext % RDPUDP_RECEIVE_SLOTS];
@@ -1965,30 +1997,30 @@ static BOOL v1_receive_source(rdpUdp* udp, UINT32 seq, const BYTE* data, size_t 
 		slot->data = nullptr;
 		slot->present = FALSE;
 		udp->buffered--;
+		udp->bufferedBytes -= chunkLength;
 		udp->recvNext++;
+		delivered++;
 		const BOOL rc = deliver(udp, chunk, chunkLength);
 		free(chunk);
 		if (!rc)
 			return FALSE;
 	}
+	if (hadGap && (udp->buffered == 0) && (delivered > 0))
+		WLog_Print(udp->log, WLOG_TRACE,
+		           "RDP-UDP v1 gap closed: delivered %" PRIuz " chunk(s), next=0x%08" PRIx32,
+		           delivered, udp->recvNext);
 	return TRUE;
 }
 
-/* Applies the peer's ACK vector, which ends at its snSourceAck, to our own packets. */
+/* Applies the peer's ACK vector, which runs descending from snSourceAck ([MS-RDPEUDP] 2.2.2.7 /
+ * [RFC4340] 11.4.2), to our own packets. */
 static void v1_process_ack_vector(rdpUdp* udp, UINT32 snSourceAck, wStream* s, size_t count)
 {
 	WINPR_ASSERT(udp);
 	WINPR_ASSERT(s);
 	/* count comes from the wire, v1_process_datagram bounds it */
 	WINPR_ASSERT(count <= RDPUDP_MAX_ACK_VECTOR);
-	const size_t start = Stream_GetPosition(s);
-	UINT32 total = 0;
-	for (size_t x = 0; x < count; x++)
-		total += (Stream_Get_UINT8(s) & 0x3Fu) + 1u; /* a run of n datagrams is sent as n - 1 */
-	if ((total == 0) || !Stream_SetPosition(s, start))
-		return;
-
-	UINT32 seq = seq32_add(seq32_diff(snSourceAck, total), 1);
+	UINT32 seq = snSourceAck;
 	for (size_t x = 0; x < count; x++)
 	{
 		const BYTE element = Stream_Get_UINT8(s);
@@ -1998,7 +2030,7 @@ static void v1_process_ack_vector(rdpUdp* udp, UINT32 snSourceAck, wStream* s, s
 		{
 			if (state == DATAGRAM_RECEIVED)
 				acknowledge_seq(udp, seq);
-			seq++;
+			seq--;
 		}
 	}
 }
@@ -2362,6 +2394,7 @@ static BOOL v3_deliver_ready(rdpUdp* udp)
 		slot->data = nullptr;
 		slot->present = FALSE;
 		udp->buffered--;
+		udp->bufferedBytes -= chunkLength;
 		udp->v3NextChannel = channel_seq_next(udp->v3NextChannel);
 		const BOOL rc = deliver(udp, chunk, chunkLength);
 		free(chunk);
@@ -2634,6 +2667,23 @@ static BOOL v3_process_datagram(rdpUdp* udp, BYTE* data, size_t length)
 		const UINT16 chunkAhead = seq16_diff(channelSeq, udp->v3NextChannel);
 		if ((chunkAhead >= udp->chunkReach) && (chunkAhead < 0x8000))
 			return TRUE;
+
+		/* Chunks buffered behind a gap are bounded by the receive budget in total bytes, as
+		 * the MTU does not bound the size of received datagrams: Windows servers send chunks
+		 * larger than the negotiated MTU during the TLS handshake. A chunk beyond the budget
+		 * is dropped as if lost - it is not marked received, so the peer sends it again, and
+		 * the gap that caused the buffering may have closed by then. The chunk next in line
+		 * is exempt: it is handed up in the same pass, and delivering it is what drains the
+		 * slots again. Without the bound, datagrams of up to 64 KiB buffered across the whole
+		 * window would amount to ~2 GiB per connection. */
+		if ((chunkAhead != 0) && (chunkAhead < udp->chunkReach) &&
+		    (udp->bufferedBytes + Stream_GetRemainingLength(s) > RDPUDP_RECEIVE_BUDGET))
+		{
+			WLog_Print(udp->log, WLOG_DEBUG,
+			           "dropping a chunk of %" PRIuz " bytes beyond the receive budget",
+			           Stream_GetRemainingLength(s));
+			return TRUE;
+		}
 	}
 
 	if (!behind)
@@ -2659,9 +2709,11 @@ static BOOL send_syn(rdpUdp* udp)
 {
 	WINPR_ASSERT(udp);
 	/* [MS-RDPEUDP] 3.1.5.1.1: zero padded to the MTU, which validates the path MTU */
+	const UINT16 mtu =
+	    ((udp->mtu >= RDPUDP_MIN_MTU) && (udp->mtu <= RDPUDP_MTU)) ? udp->mtu : RDPUDP_MTU;
 	BYTE syn[RDPUDP_MTU] = WINPR_C_ARRAY_INIT;
 	wStream sbuffer = WINPR_C_ARRAY_INIT;
-	wStream* s = Stream_StaticInit(&sbuffer, syn, sizeof(syn));
+	wStream* s = Stream_StaticInit(&sbuffer, syn, mtu);
 	if (!s)
 		return FALSE;
 	const UINT16 version = udp->offerV3 ? RDPUDP_PROTOCOL_VERSION_3 : RDPUDP_PROTOCOL_VERSION_2;
@@ -2673,8 +2725,8 @@ static BOOL send_syn(rdpUdp* udp)
 
 	/* RDPUDP_SYNDATA_PAYLOAD */
 	Stream_Write_UINT32_BE(s, udp->initialSequence);
-	Stream_Write_UINT16_BE(s, RDPUDP_MTU); /* uUpStreamMtu */
-	Stream_Write_UINT16_BE(s, RDPUDP_MTU); /* uDownStreamMtu */
+	Stream_Write_UINT16_BE(s, mtu); /* uUpStreamMtu */
+	Stream_Write_UINT16_BE(s, mtu); /* uDownStreamMtu */
 
 	/* RDPUDP_SYNDATAEX_PAYLOAD */
 	Stream_Write_UINT16_BE(s, RDPUDP_VERSION_INFO_VALID);
@@ -2684,9 +2736,10 @@ static BOOL send_syn(rdpUdp* udp)
 
 	udp->synSent = now_ms(udp);
 	udp->synAttempts++;
-	WLog_Print(udp->log, WLOG_DEBUG, "sending SYN #%" PRIu32 " offering version 0x%04" PRIx16,
-	           udp->synAttempts, version);
-	return rdpudp_send_raw(udp, syn, sizeof(syn));
+	WLog_Print(udp->log, WLOG_DEBUG,
+	           "sending SYN #%" PRIu32 " offering version 0x%04" PRIx16 ", MTU %" PRIu16,
+	           udp->synAttempts, version, mtu);
+	return rdpudp_send_raw(udp, syn, mtu);
 }
 
 WINPR_ATTR_NODISCARD
@@ -2749,8 +2802,12 @@ static BOOL process_syn_ack(rdpUdp* udp, const BYTE* data, size_t length)
 			break;
 	}
 
-	if ((upMtu < RDPUDP_MIN_MTU) || (upMtu > RDPUDP_MTU))
+	const UINT16 maxMtu =
+	    ((udp->mtu >= RDPUDP_MIN_MTU) && (udp->mtu <= RDPUDP_MTU)) ? udp->mtu : RDPUDP_MTU;
+	if (upMtu < RDPUDP_MIN_MTU)
 		upMtu = RDPUDP_MIN_MTU;
+	else if (upMtu > maxMtu)
+		upMtu = maxMtu;
 
 	udp->mtu = upMtu;
 	udp->version = version;
@@ -2898,6 +2955,12 @@ static BOOL run_timers(rdpUdp* udp)
 	    (udp->bufferingSince > udp->lastDelivery) ? udp->bufferingSince : udp->lastDelivery;
 	if ((udp->buffered > 0) && (now - progress > RDPUDP_STALL_TIMEOUT_MS))
 	{
+		WLog_Print(udp->log, WLOG_DEBUG,
+		           "RDP-UDP stall: version=0x%04" PRIx16 " recvNext=0x%08" PRIx32
+		           " recvHighest=0x%08" PRIx32 " ackStart=0x%08" PRIx32 " buffered=%" PRIuz
+		           " lastRxAge=%" PRIu64 "ms",
+		           udp->version, udp->recvNext, udp->recvHighest, udp->ackVectorStart,
+		           udp->buffered, now - udp->lastReceived);
 		rdpudp_fail(udp, "the stream is stuck behind a chunk the peer no longer resends");
 		return FALSE;
 	}
@@ -2921,7 +2984,7 @@ static BOOL run_timers(rdpUdp* udp)
 		/* Resends use new sequence numbers. If the gap between the newest and oldest in-flight
 		 * packets reaches the limit, the oldest is resent first to advance sendBase; others
 		 * are handled in the next scan, which occurs immediately. */
-		if (udp->server && v3 && (p->seq != udp->sendBase) &&
+		if (v3 && (p->seq != udp->sendBase) &&
 		    (seq16_diff(WINPR_ASSERTING_INT_CAST(UINT16, udp->nextCoded),
 		                WINPR_ASSERTING_INT_CAST(UINT16, udp->sendBase)) >=
 		     RDPUDP2_MAX_RESEND_SPAN))
@@ -3069,6 +3132,9 @@ rdpUdp* rdpudp_new(wLog* log, const BYTE* cookieHash, rdpUdpReceiveFn receive, v
 
 	if (winpr_RAND(&udp->initialSequence, sizeof(udp->initialSequence)) < 0)
 		goto fail;
+	/* Avoid UINT32_MAX (-1), which [MS-TSGU] AASYNDATA uses as an unset ISN sentinel. */
+	if (udp->initialSequence == UINT32_MAX)
+		udp->initialSequence = 1;
 
 	return udp;
 fail:
@@ -3144,6 +3210,71 @@ BOOL rdpudp_connect(rdpUdp* udp, const struct sockaddr* addr, size_t addrlen)
 	udp->state = RDPUDP_STATE_SYN_SENT;
 	udp->lastReceived = now_ms(udp);
 	return send_syn(udp);
+}
+
+BOOL rdpudp_connect_custom(rdpUdp* udp, rdpUdpSendFn send, void* sendCustom, UINT16 maxMtu)
+{
+	WINPR_ASSERT(udp);
+	WINPR_ASSERT(send);
+
+	if (udp->state != RDPUDP_STATE_CLOSED)
+		return FALSE;
+
+	UINT16 mtu = (maxMtu == 0 || maxMtu > RDPUDP_MTU) ? RDPUDP_MTU : maxMtu;
+	if (mtu < RDPUDP_MIN_MTU)
+		mtu = RDPUDP_MIN_MTU;
+
+	udp->ownsSocket = FALSE;
+	udp->sendFn = send;
+	udp->sendCustom = sendCustom;
+	udp->mtu = mtu;
+	udp->state = RDPUDP_STATE_SYN_SENT;
+	udp->lastReceived = now_ms(udp);
+	return send_syn(udp);
+}
+
+BOOL rdpudp_attach_established(rdpUdp* udp, rdpUdpSendFn send, void* sendCustom,
+                               UINT32 peerInitialSequence, UINT16 maxMtu)
+{
+	WINPR_ASSERT(udp);
+	WINPR_ASSERT(send);
+
+	if (udp->state != RDPUDP_STATE_CLOSED)
+		return FALSE;
+
+	UINT16 mtu = (maxMtu == 0 || maxMtu > RDPUDP_MTU) ? RDPUDP_MTU : maxMtu;
+	if (mtu < RDPUDP_MIN_MTU)
+		mtu = RDPUDP_MIN_MTU;
+
+	udp->ownsSocket = FALSE;
+	udp->sendFn = send;
+	udp->sendCustom = sendCustom;
+	udp->mtu = mtu;
+	udp->version = RDPUDP_PROTOCOL_VERSION_1;
+	udp->peerWindow = RDPUDP_RECEIVE_WINDOW;
+	udp->peerInitialSequence = peerInitialSequence;
+	udp->recvNext = seq32_add(peerInitialSequence, 1);
+	udp->recvHighest = peerInitialSequence;
+	udp->ackVectorStart = seq32_add(peerInitialSequence, 1);
+	udp->nextSource = seq32_add(udp->initialSequence, 1);
+	udp->nextCoded = seq32_add(udp->initialSequence, 1);
+	udp->sendBase = seq32_add(udp->initialSequence, 1);
+	udp->lastReceived = now_ms(udp);
+	udp->lastDelivery = udp->lastReceived;
+	udp->ackPending = TRUE;
+	udp->state = RDPUDP_STATE_ESTABLISHED;
+
+	WLog_Print(udp->log, WLOG_INFO,
+	           "RDP-UDP connected via RD Gateway, protocol version 0x%04" PRIx16 ", MTU %" PRIu16
+	           " (sendISN=0x%08" PRIx32 ", recvISN=0x%08" PRIx32 ")",
+	           udp->version, mtu, udp->initialSequence, peerInitialSequence);
+	return rdpudp_send_ack(udp);
+}
+
+UINT32 rdpudp_get_initial_sequence(const rdpUdp* udp)
+{
+	WINPR_ASSERT(udp);
+	return udp->initialSequence;
 }
 
 /* [MS-RDPEUDP] 3.1.5.1.3: The SYN+ACK is a SYN that acknowledges the client's
@@ -3303,12 +3434,12 @@ BOOL rdpudp_get_syn_cookie_hash(const BYTE* data, size_t length, BYTE hash[32])
 	return TRUE;
 }
 
-BOOL rdpudp_receive(rdpUdp* udp, BYTE* data, size_t length)
+BOOL rdpudp_receive_datagram(rdpUdp* udp, BYTE* data, size_t length)
 {
 	WINPR_ASSERT(udp);
 	WINPR_ASSERT(data); /* process_datagram requires a buffer even for empty datagrams */
 
-	if (udp->state != RDPUDP_STATE_ESTABLISHED)
+	if ((udp->state != RDPUDP_STATE_ESTABLISHED) && (udp->state != RDPUDP_STATE_SYN_SENT))
 		return FALSE;
 	if (!process_datagram(udp, data, length))
 	{
@@ -3317,13 +3448,22 @@ BOOL rdpudp_receive(rdpUdp* udp, BYTE* data, size_t length)
 	}
 	if (udp->state == RDPUDP_STATE_FAILED)
 		return FALSE;
-	if (!v3_ack_if_due(udp))
+	if (udp->state == RDPUDP_STATE_ESTABLISHED)
+		return v3_ack_if_due(udp);
+	return TRUE;
+}
+
+BOOL rdpudp_receive(rdpUdp* udp, BYTE* data, size_t length)
+{
+	if (!rdpudp_receive_datagram(udp, data, length))
 		return FALSE;
-	if (!ack_when_due(udp))
+	if ((udp->state == RDPUDP_STATE_ESTABLISHED) && !ack_when_due(udp))
 		return FALSE;
 	if (!run_timers(udp))
 		return FALSE;
-	return flush_send_queue(udp);
+	if (udp->state == RDPUDP_STATE_ESTABLISHED)
+		return flush_send_queue(udp);
+	return TRUE;
 }
 
 SOCKET rdpudp_get_socket(const rdpUdp* udp)

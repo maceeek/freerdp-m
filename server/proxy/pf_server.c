@@ -138,6 +138,13 @@ static BOOL pf_server_get_target_info(rdpContext* context, rdpSettings* settings
 	                           &ev))
 		return FALSE;
 
+	/* a configured level raises the default for all targets, only a fixed target may lower it */
+	if (config->TargetTlsSecLevel > freerdp_settings_get_uint32(settings, FreeRDP_TlsSecLevel))
+	{
+		if (!freerdp_settings_set_uint32(settings, FreeRDP_TlsSecLevel, config->TargetTlsSecLevel))
+			return FALSE;
+	}
+
 	switch (ev.fetch_method)
 	{
 		case PROXY_FETCH_TARGET_METHOD_DEFAULT:
@@ -365,7 +372,7 @@ static BOOL pf_server_post_connect(freerdp_peer* peer)
 	if (!pf_server_get_target_info(peer->context, client_settings, pdata->config))
 	{
 		PROXY_LOG_INFO(TAG, ps, "pf_server_get_target_info failed!");
-		return FALSE;
+		goto fail;
 	}
 
 	PROXY_LOG_INFO(TAG, ps, "remote target is %s:%" PRIu32 "",
@@ -373,17 +380,24 @@ static BOOL pf_server_post_connect(freerdp_peer* peer)
 	               freerdp_settings_get_uint32(client_settings, FreeRDP_ServerPort));
 
 	if (!pf_modules_run_hook(pdata->module, HOOK_TYPE_SERVER_POST_CONNECT, pdata, peer))
-		return FALSE;
+		goto fail;
 
-	/* Start a proxy's client in it's own thread */
+	/* Start a proxy's client in it's own thread. Once started, the client
+	 * thread owns the client context and releases it when the thread terminates. */
 	pdata->client_thread = CreateThread(nullptr, 0, pf_client_start, pc, 0, nullptr);
 	if (!pdata->client_thread)
 	{
 		PROXY_LOG_ERR(TAG, ps, "failed to create client thread");
-		return FALSE;
+		goto fail;
 	}
 
 	return TRUE;
+
+fail:
+	/* The client thread was never started, so the context must be released here. */
+	proxy_data_set_client_context(pdata, nullptr);
+	freerdp_client_context_free(&pc->cctx.context);
+	return FALSE;
 }
 
 WINPR_ATTR_NODISCARD
@@ -456,16 +470,6 @@ static BOOL pf_server_receive_channel_data_hook(freerdp_peer* peer, UINT16 chann
 	proxyData* pdata = ps->pdata;
 	WINPR_ASSERT(pdata);
 
-	pClientContext* pc = proxy_data_get_client_context(ps->pdata);
-
-	/*
-	 * client side is not initialized yet, call original callback.
-	 * this is probably a drdynvc message between peer and proxy server,
-	 * which doesn't need to be proxied.
-	 */
-	if (!pc)
-		goto original_cb;
-
 	{
 		const pServerStaticChannelContext* channel =
 		    HashTable_GetItemValue(ps->channelsByFrontId, &channelId64);
@@ -489,7 +493,20 @@ static BOOL pf_server_receive_channel_data_hook(freerdp_peer* peer, UINT16 chann
 				ev.data_len = size;
 				ev.flags = flags;
 				ev.total_size = totalSize;
-				return IFCALLRESULT(TRUE, pc->sendChannelData, pc, &ev);
+
+				pClientContext* pc = proxy_data_get_client_context(ps->pdata);
+
+				/*
+				 * client side is not initialized yet, call original callback.
+				 * this is probably a drdynvc message between peer and proxy server,
+				 * which doesn't need to be proxied.
+				 */
+				if (!pc)
+					goto original_cb;
+
+				const BOOL rc = IFCALLRESULT(TRUE, pc->sendChannelData, pc, &ev);
+				proxy_data_return_client_context(ps->pdata, pc);
+				return rc;
 			}
 			case PF_CHANNEL_RESULT_DROP:
 				return TRUE;
@@ -675,9 +692,7 @@ static DWORD WINAPI pf_server_handle_peer(LPVOID arg)
 	proxyServer* server = (proxyServer*)client->ContextExtra;
 	WINPR_ASSERT(server);
 
-	ArrayList_Lock(server->peer_list);
 	size_t count = ArrayList_Count(server->peer_list);
-	ArrayList_Unlock(server->peer_list);
 
 	proxyData* pdata = proxy_data_new();
 	if (!pdata)
@@ -815,8 +830,6 @@ fail:
 	/* Abort the client. */
 	proxy_data_abort_connect(pdata);
 
-	(void)pf_modules_run_hook(pdata->module, HOOK_TYPE_SERVER_SESSION_END, pdata, client);
-
 	PROXY_LOG_INFO(TAG, ps, "freeing server's channels");
 
 	WINPR_ASSERT(client->Close);
@@ -824,6 +837,13 @@ fail:
 
 	WINPR_ASSERT(client->Disconnect);
 	client->Disconnect(client);
+
+	/* The client thread runs module hooks and filters until it exits. Only then may the modules
+	 * free their session data. */
+	if (pdata->client_thread)
+		(void)WaitForSingleObject(pdata->client_thread, INFINITE);
+
+	(void)pf_modules_run_hook(pdata->module, HOOK_TYPE_SERVER_SESSION_END, pdata, client);
 
 out_free_peer:
 	PROXY_LOG_INFO(TAG, ps, "freeing proxy data");
@@ -885,9 +905,7 @@ static BOOL pf_server_start_peer(freerdp_peer* client)
 	}
 
 	args->thread = hThread;
-	ArrayList_Lock(server->peer_list);
 	const BOOL appended = ArrayList_Append(server->peer_list, hThread);
-	ArrayList_Unlock(server->peer_list);
 	if (!appended)
 	{
 		(void)CloseHandle(hThread);
@@ -1087,7 +1105,7 @@ proxyServer* pf_server_new(const proxyConfig* config)
 	if (!server->listener)
 		goto out;
 
-	server->peer_list = ArrayList_New(FALSE);
+	server->peer_list = ArrayList_New(TRUE);
 	if (!server->peer_list)
 		goto out;
 

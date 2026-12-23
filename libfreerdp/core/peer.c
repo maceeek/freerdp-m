@@ -472,6 +472,16 @@ static state_run_t peer_recv_tpkt_pdu(freerdp_peer* client, wStream* s)
 	if (!rdp_handle_optional_rdp_decryption(rdp, s, &length, &securityFlags))
 		return STATE_RUN_FAILED;
 
+	const BOOL isMessageChannel =
+	    (rdp->mcs->messageChannelId > 0) && (channelId == rdp->mcs->messageChannelId);
+
+	/* licensing (handled above) and message channel PDUs may be sent unencrypted */
+	if (rdp->do_crypt && !isMessageChannel && !(securityFlags & SEC_ENCRYPT))
+	{
+		WLog_ERR(TAG, "client sent an unencrypted PDU although encryption was negotiated");
+		return STATE_RUN_FAILED;
+	}
+
 	if (channelId == MCS_GLOBAL_CHANNEL_ID)
 	{
 		char buffer[256] = WINPR_C_ARRAY_INIT;
@@ -511,7 +521,7 @@ static state_run_t peer_recv_tpkt_pdu(freerdp_peer* client, wStream* s)
 				return STATE_RUN_FAILED;
 		}
 	}
-	else if ((rdp->mcs->messageChannelId > 0) && (channelId == rdp->mcs->messageChannelId))
+	else if (isMessageChannel)
 	{
 		if (!settings->UseRdpSecurityLayer)
 		{
@@ -714,12 +724,12 @@ static state_run_t peer_unexpected_client_message(rdpRdp* rdp, UINT32 flag)
 	return STATE_RUN_SUCCESS; /* we ignore this as per spec input PDU are already allowed */
 }
 
-/* Once a tunnel is offered, the Initiate Multitransport Response may arrive in any
- * finalization state. Failures handling this response must be preserved; other failures
- * in these states are ignored. */
+/* A PDU that was processed successfully but does not advance the finalization sequence
+ * (e.g. input or channel data) is ignored. Failures must be preserved: the PDU handlers
+ * (channel data, Initiate Multitransport Response, ...) rely on them ending the connection. */
 static state_run_t peer_unexpected_finalize_message(rdpRdp* rdp, state_run_t ret, UINT32 flag)
 {
-	if (state_run_failed(ret) && multitransport_server_response_failed(rdp->multitransport))
+	if (state_run_failed(ret))
 		return ret;
 	return peer_unexpected_client_message(rdp, flag);
 }
@@ -849,7 +859,9 @@ static state_run_t peer_recv_callback_internal(WINPR_ATTR_UNUSED rdpTransport* t
 				settings->RdpSecurity = (SelectedProtocol == PROTOCOL_RDP) != 0;
 
 				client->authenticated = FALSE;
-				if (SelectedProtocol & PROTOCOL_HYBRID)
+				/* HYBRID_EX is NLA as well, but only has an identity if NLA did run here */
+				if ((SelectedProtocol & PROTOCOL_HYBRID) ||
+				    ((SelectedProtocol & PROTOCOL_HYBRID_EX) && nego_get_identity(rdp->nego)))
 				{
 					SEC_WINNT_AUTH_IDENTITY_INFO* identity =
 					    (SEC_WINNT_AUTH_IDENTITY_INFO*)nego_get_identity(rdp->nego);
@@ -1632,6 +1644,10 @@ BOOL freerdp_peer_context_new_ex(freerdp_peer* client, const rdpSettings* settin
 		WLog_ERR(TAG, "calloc failed!");
 		goto fail;
 	}
+
+	IFCALLRET(client->ContextConfigure, ret, client, context);
+	if (!ret)
+		goto fail;
 
 	if (!freerdp_peer_transport_setup(client))
 		goto fail;

@@ -543,8 +543,10 @@ static SECURITY_STATUS SEC_ENTRY kerberos_AcquireCredentialsHandleA(
 
 	if (principal)
 	{
-		/* Use the default cache if it's initialized with the right principal */
-		if (krb5_cc_cache_match(ctx, principal, &ccache) == KRB5_CC_NOTFOUND)
+		/* Use the cache of the collection that is initialized with the right principal. On a
+		 * match krb5_cc_cache_match returns that cache open, on any other result none. */
+		const krb5_error_code match = krb5_cc_cache_match(ctx, principal, &ccache);
+		if (match == KRB5_CC_NOTFOUND)
 		{
 			if (own_ccache)
 			{
@@ -561,6 +563,8 @@ static SECURITY_STATUS SEC_ENTRY kerberos_AcquireCredentialsHandleA(
 				goto cleanup;
 			ccache_initialized = TRUE;
 		}
+		else if (match == 0)
+			own_ccache = FALSE;
 		else
 		{
 			if (krb_log_exec(krb5_cc_default, ctx, &ccache))
@@ -1025,7 +1029,7 @@ static BOOL kerberos_rd_tgt_req(WinPrAsn1Decoder* dec, char** target)
 		rc = kerberos_rd_tgt_req_tag2(&dec2, buf, len);
 		if (rc)
 		{
-			const size_t res = WinPrAsn1DecReadContextualTag(dec, &tag, dec);
+			const size_t res = WinPrAsn1DecReadContextualTag(dec, &tag, &dec2);
 			if (res == 0)
 				checkForTag3 = FALSE;
 		}

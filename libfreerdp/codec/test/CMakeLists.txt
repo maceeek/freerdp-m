@@ -15,12 +15,14 @@ set(TESTS
     TestFreeRDPCodecPlanarBuffers.c
     TestFreeRDPCodecCopy.c
     TestFreeRDPCodecYuv.c
+    TestFreeRDPCodecYuvNV12.c
     TestFreeRDPCodecCursor.c
     TestFreeRDPCodecClear.c
     TestFreeRDPCodecInterleaved.c
     TestFreeRDPCodecProgressive.c
     TestFreeRDPCodecRemoteFX.c
     TestFreeRDPCodecAudio.c
+    TestFreeRDPCodecVideo.c
 )
 
 if(NOT BUILD_TESTING_NO_H264)
@@ -48,6 +50,7 @@ endif()
 
 if(BUILD_TESTING_INTERNAL)
   list(APPEND TESTS TestFreeRDPCodecMppc.c TestFreeRDPCodecNCrush.c TestFreeRDPCodecXCrush.c)
+  list(APPEND TESTS TestFreeRDPCodecNSCodec.c)
 endif()
 
 file(GLOB CURSOR_TESTCASES_C LIST_DIRECTORIES false RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} "cursor/*.c")
@@ -108,7 +111,17 @@ set_property(TARGET ${MODULE_NAME} PROPERTY FOLDER "FreeRDP/Test")
 add_executable(img2bgra img2bgra.c)
 target_link_libraries(img2bgra PRIVATE winpr)
 
-set(FUZZERS TestFuzzCodecs.c TestFuzzNSCodec.c TestFuzzClearCompress.c)
+set(FUZZERS
+    TestFuzzCodecs.c
+    TestFuzzNSCodec.c
+    TestFuzzClearCompress.c
+    TestFuzzZGfxDecompress.c
+    TestFuzzZGfxRoundtrip.c
+    TestFuzzRemoteFXDecode.c
+    TestFuzzProgressiveDecode.c
+    TestFuzzRemoteFXRoundtrip.c
+    TestFuzzProgressiveRoundtrip.c
+)
 
 include(AddFuzzerTest)
 add_fuzzer_test("${FUZZERS}" "freerdp winpr")

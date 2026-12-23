@@ -30,6 +30,8 @@
 
 #include <freerdp/types.h>
 
+#include "sdl_wayland.hpp"
+
 class SdlWindow;
 
 /* A decoded RAIL window icon (BGRA32 pixels). */
@@ -75,7 +77,9 @@ class SdlRailWindow
 	[[nodiscard]] bool localMoveSizeChanged() const;
 	/* Where the server re-anchored its window mid-move (valid when localMoveSizeChanged()). */
 	[[nodiscard]] SDL_Point localMoveServerPos() const;
-	void adoptLocalGeometry(const SDL_Rect& rect);
+	void adoptLocalGeometry(const SDL_Rect& rect, bool keepDirty = false);
+	/* No SDL calls: safe from the RDP thread. */
+	void adoptServerPosition(const SDL_Rect& rect);
 	/* Resize anchor corner during local resize. */
 	void setResizeAnchor(bool right, bool bottom);
 
@@ -121,9 +125,29 @@ class SdlRailWindow
 	/* Raw server frame margins. */
 	void setFrameMargins(const SDL_Rect& m);
 	[[nodiscard]] SDL_Rect frameMargins() const;
+	/* Frame to add around a ClientWindowMove rect. */
+	[[nodiscard]] SDL_Rect moveFrame(const SDL_Rect& sessionMargins) const;
+	void noteMoveSent(const SDL_Rect& sent, const SDL_Rect& frame, bool correction);
+	[[nodiscard]] bool learnMoveFrame(const SDL_Rect& answer, SDL_Rect& intended);
 	[[nodiscard]] bool takeUnconfirmedReport(SDL_Rect& rect);
+	/* With changed: 0 unless the display may have changed. */
+	[[nodiscard]] SDL_DisplayID display(bool* changed = nullptr) const;
 	void noteDisplayChange();
 	[[nodiscard]] bool takeDisplayChange(bool now);
+	/** Local window size in server pixels; SDL sizes are in points. */
+	[[nodiscard]] SDL_Point localSize() const;
+	[[nodiscard]] bool hasDensityChange() const;
+	enum class ScaleAction
+	{
+		None,
+		Reapply,
+		Report,
+	};
+	/* Call after the syncGeometry guards. */
+	[[nodiscard]] ScaleAction applyScaleChange(bool serverScales, SDL_Point& outerSize,
+	                                           bool& resizeAroundContent);
+	void syncDensityBaseline();
+	void noteUserDrag();
 	[[nodiscard]] bool deferMaximizeUntilEcho();
 	[[nodiscard]] bool takeMaximizeAfterEcho();
 
@@ -144,6 +168,8 @@ class SdlRailWindow
 	[[nodiscard]] bool isFrame() const;
 	/* Local window insets for resize bands. */
 	[[nodiscard]] SDL_Rect insets() const;
+	/** A position over the band outside the server's resize margin, moved onto that margin. */
+	[[nodiscard]] SDL_FPoint hitPosition(const SDL_FPoint& pos) const;
 	/* Server rect inflated by insets() = the local SDL window's on-screen geometry. */
 	[[nodiscard]] SDL_Rect outerRect() const;
 	/* Server coordinate for window-local (0,0), aligned with blit anchor. */
@@ -162,8 +188,9 @@ class SdlRailWindow
 	/* Application ID reported by the server (RAIL Get AppID); used as the window's app_id. */
 	void setAppId(const std::string& appId);
 	void setVisible(bool visible);
-	/* Window icon (WindowIcon/WindowCachedIcon orders); applied in reconcile. */
-	void setIcon(const SdlRailIcon& icon);
+	/* Window icon (WindowIcon/WindowCachedIcon orders); applied in reconcile. Once a big icon
+	 * has arrived, small ones are ignored. */
+	void setIcon(const SdlRailIcon& icon, bool big);
 
 	/* --- main thread only (SDL window ops) --- */
 
@@ -217,6 +244,8 @@ class SdlRailWindow
 	}
 	/* Insets have not yet been updated for the current maximized state. */
 	[[nodiscard]] bool insetsStale() const;
+	/** SDL changes its insets with the window state: follow before the size is read. */
+	void syncBorderInsets(bool ignoreLocalMove = false);
 	/* Local or live-WM maximized (railMaximized may lag the SDL flag during a snap). */
 	[[nodiscard]] bool effectivelyMaximized() const;
 	/* Transition in flight (local intent vs server state). WM resizes only trusted outside. */
@@ -248,7 +277,9 @@ class SdlRailWindow
 	bool applyServerState(StateSync& s, const char* what, bool (*enter)(SDL_Window*));
 	/* Caller holds _gfxLock. */
 	[[nodiscard]] bool restoreRectPending() const;
-	void setAppliedInsets(const SDL_Rect& insets); /* caller holds _gfxLock */
+	void adoptGeometry(const SDL_Rect& rect, bool keepDirty, bool updateSize);
+	void recordSizeBaseline(const SDL_Point& outerPixels); /* caller holds _gfxLock */
+	void setAppliedInsets(const SDL_Rect& insets);         /* caller holds _gfxLock */
 	[[nodiscard]] bool styleResizable() const; /* caller holds _gfxLock */
 	/* Popups whose GFX surface may carry per-pixel alpha (paintGfx). */
 	[[nodiscard]] bool honorsAlpha() const
@@ -264,7 +295,9 @@ class SdlRailWindow
 	}
 	[[nodiscard]] bool isFullDisplaySize() const; /* caller holds _gfxLock */
 	/* Band eligibility margins. */
-	[[nodiscard]] SDL_Rect bandMargins() const;
+	[[nodiscard]] SDL_Rect bandMargins(bool restored = false) const;
+	[[nodiscard]] SDL_Rect borderBand(const SDL_Rect& margins) const;
+	void pushBorderInsets();
 	[[nodiscard]] SDL_Rect bandInsets() const;      /* caller holds _gfxLock */
 	[[nodiscard]] SDL_Point blitOffset() const;     /* caller holds _gfxLock */
 	[[nodiscard]] SDL_Rect targetOuterRect() const; /* caller holds _gfxLock */
@@ -276,6 +309,10 @@ class SdlRailWindow
 
 	uint64_t _id;
 	std::unique_ptr<SdlWindow> _win; /* local window+renderer (lazy, main thread) */
+	/* Destroyed before _win. */
+	std::unique_ptr<SdlWaylandProbe, void (*)(SdlWaylandProbe*)> _probe{
+		nullptr, sdl_wayland_probe_destroy
+	};
 	SDL_Rect _windowRect;            /* server offset/size */
 	SDL_Point _localShift = { 0, 0 }; /* Offset applied to local window coordinates */
 	uint32_t _style = 0;
@@ -286,6 +323,12 @@ class SdlRailWindow
 	uint64_t _ownerId = 0;
 	SDL_Rect _resizeMargins = { 0, 0, 0, 0 }; /* x=left y=top w=right h=bottom */
 	SDL_Rect _frameMargins = { 0, 0, 0, 0 };  /* raw server margins, for ClientWindowMove */
+	SDL_Rect _moveFrame = { 0, 0, 0, 0 };
+	bool _moveFrameKnown = false;
+	SDL_Rect _sentMove = { 0, 0, 0, 0 }; /* last ClientWindowMove, until answered */
+	SDL_Rect _sentFrame = { 0, 0, 0, 0 };
+	unsigned _sentAnswers = 0; /* answers still to look at */
+	bool _sentCorrection = false;
 	/* Insets applied to active SDL window; stripped to recover server coordinates. */
 	SDL_Rect _appliedInsets = { 0, 0, 0, 0 };
 	bool _wasMaximized = false; /* refresh insets on the maximize rising edge */
@@ -305,6 +348,7 @@ class SdlRailWindow
 	std::string _title = "RdpRailWindow";
 	SdlRailIcon _icon;
 	bool _iconDirty = false;
+	bool _hasBigIcon = false;
 	bool _visible = false;
 	bool _geometryDirty = true;
 	bool _titleDirty = false;
@@ -335,6 +379,7 @@ class SdlRailWindow
 	bool _maximizeAfterEcho = false; /* SC_MAXIMIZE once _reported is answered */
 	bool _wmRefused = false;        /* WM refused resize; adopt its geometry (takeWmOverride) */
 	SDL_Rect _wmRefusedOuter = { 0, 0, 0, 0 };
+	SDL_Rect _tileKept = { 0, 0, 0, 0 }; /* local size and server size last reported for a tile */
 	bool _resizeAnchorRight = false;  /* anchor stale frame to the right edge (left-side resize) */
 	bool _resizeAnchorBottom = false; /* anchor stale frame to the bottom edge (top-side resize) */
 	/* Timeout deadline for anchored frames during resize completion. */
@@ -345,6 +390,8 @@ class SdlRailWindow
 	uint64_t _localRestoreUntil = 0;
 	bool _restoreRetried = false;
 	bool _restoreRetry = false;
+	SDL_Rect _borderInsets = { 0, 0, 0, 0 }; /* Wayland insets given to SDL, in points */
+	bool _insetsNeedResize = false; /* Pending Wayland resize to commit updated border insets */
 	/* Content origin offset inside current GFX surface. */
 	SDL_Point _gfxVisOrigin = { 0, 0 };
 	SDL_Rect _extentsApplied = { 0, 0, 0, 0 }; /* X11 extents sent to the WM */
@@ -373,6 +420,16 @@ class SdlRailWindow
 	int _lastGfxH = 0;
 	bool _needsFullBlit = true;
 	SDL_Point _requestedRel = { 0, 0 };
+	/* Caller holds _gfxLock. */
+	void placeProbe();
+	[[nodiscard]] SDL_Point sizeInPoints(const SDL_Point& pixels);
+	[[nodiscard]] float pixelDensity() const;
+	float _density = 1.0f;   /* pixels per point when the size was last applied */
+	SDL_Point _sizePixels{}; /* the size we applied, in server pixels ... */
+	SDL_Point _sizePoints{}; /* ... and in points */
+	SDL_Point _sizeBandPoints{};
+	Uint64 _shownAt = 0;
+	bool _userDragged = false; /* moved or sized by the user: its scale is known */
 	Uint64 _requestedAt = 0;
 	std::optional<SDL_Point> _pendingRel; /* configured, shown with our next commit */
 	std::optional<SDL_Point> _placedRel;  /* committed, input is mapped with it */

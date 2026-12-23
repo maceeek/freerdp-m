@@ -224,17 +224,14 @@ static bool operator==(const CLIPRDR_FORMAT& lhs, const CLIPRDR_FORMAT& rhs)
 }
 
 sdlClip::sdlClip(SdlContext* sdl)
-    : _sdl(sdl), _file(cliprdr_file_context_new(this)), _log(WLog_Get(TAG)),
-      _system(ClipboardCreate()), _event(CreateEventA(nullptr, TRUE, FALSE, nullptr)),
-      _uuid(sdl::utils::generate_uuid_v4())
+    : _sdl(sdl), _log(WLog_Get(TAG)), _system(ClipboardCreate()),
+      _event(CreateEventA(nullptr, TRUE, FALSE, nullptr)), _uuid(sdl::utils::generate_uuid_v4())
 {
 	WINPR_ASSERT(sdl);
 
 	std::stringstream ss;
 	ss << s_mime_freerdp_update << "-" << _uuid;
 	_mime_uuid = ss.str();
-
-	std::ignore = cliprdr_file_context_set_locally_available(_file, TRUE);
 }
 
 sdlClip::~sdlClip()
@@ -256,6 +253,15 @@ bool sdlClip::init(CliprdrClientContext* clip)
 	WINPR_ASSERT(clip);
 	ClipboardLockGuard systemlock(_system);
 	std::scoped_lock lock(_lock);
+	/* Not in the constructor: with FUSE this mounts a file system. Kept after uninit(), as offers
+	 * on the local clipboard can still refer to it. */
+	if (!_file)
+	{
+		_file = cliprdr_file_context_new(this);
+		if (!_file)
+			return false;
+		std::ignore = cliprdr_file_context_set_locally_available(_file, TRUE);
+	}
 	_ctx = clip;
 	clip->custom = this;
 	_ctx->MonitorReady = sdlClip::MonitorReady;
@@ -310,7 +316,12 @@ bool sdlClip::contains(const char** mime_types, Sint32 count)
 
 bool sdlClip::ownsClipboard() const
 {
-	return hasMime(localMimeTypes(), _mime_uuid.c_str());
+	if (hasMime(localMimeTypes(), _mime_uuid.c_str()))
+		return true;
+
+	/* The Windows OLE clipboard can not report the private MIME type through SDL. Ask the
+	 * native file backend whether the current clipboard is this session's offer. */
+	return cliprdr_file_context_owns_local_clipboard(_file);
 }
 
 bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
@@ -372,11 +383,12 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 	if (contains(mime_types, WINPR_ASSERTING_INT_CAST(Sint32, nformats)))
 		return true;
 
-	/* SDL holds this session's server data right now, so this update was queued before our
-	 * later SDL_SetClipboardData took effect: typically the selection a compositor re-sends on
-	 * focus-in, racing a server format list. Announcing it would replace the fresh server
-	 * clipboard with the stale local one (and the server would then ask us for data we no
-	 * longer own). A genuine local change cancels our data before its update is queued. */
+	/* SDL or the native file backend holds this session's server data right now, so this
+	 * update was queued before our later SDL_SetClipboardData or OLE offer took effect:
+	 * typically the selection a compositor re-sends on focus-in, racing a server format
+	 * list. Announcing it would replace the fresh server clipboard with the stale local one
+	 * (and the server would then ask us for data we no longer own). A genuine local change
+	 * cancels our data before its update is queued. */
 	if (ownsClipboard())
 	{
 		WLog_Print(_log, WLOG_DEBUG, "ignoring stale local clipboard update");
@@ -401,6 +413,15 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 
 	std::vector<std::string> clientFormatNames;
 	std::vector<CLIPRDR_FORMAT> clientFormats;
+
+#if defined(_WIN32)
+	/* SDL's Windows clipboard backend does not report CF_HDROP as a MIME type. The native
+	 * file backend reads it directly; the actual URI list is read again when the server
+	 * requests FileGroupDescriptorW. */
+	size_t nativeFilesSize = 0;
+	std::shared_ptr<void> nativeFiles(
+	    cliprdr_file_context_get_local_uri_list(_file, &nativeFilesSize), free);
+#endif
 
 	const char** clipboard_mime_formats = mime_types;
 
@@ -470,6 +491,11 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
 			}
 		}
 	}
+
+#if defined(_WIN32)
+	sdl_clip_format_selection::appendWindowsFileFormats(clientFormatNames, nativeFiles != nullptr,
+	                                                    filePushed);
+#endif
 
 	std::sort(clientFormatNames.begin(), clientFormatNames.end());
 	clientFormatNames.erase(std::unique(clientFormatNames.begin(), clientFormatNames.end()),
@@ -641,13 +667,8 @@ uint32_t sdlClip::serverIdForMime(const std::string& mime)
 	if (mime_is_file(mime))
 		cmp = s_type_FileGroupDescriptorW;
 
-	for (auto& format : _serverFormats)
-	{
-		if (!format.formatName())
-			continue;
-		if (cmp == format.formatName())
-			return format.formatId();
-	}
+	if (const auto formatId = sdl_clip_format_selection::formatIdForName(_serverFormats, cmp))
+		return formatId;
 
 	if (mime_is_image(mime) || mime_is_bmp(mime))
 	{
@@ -656,16 +677,20 @@ uint32_t sdlClip::serverIdForMime(const std::string& mime)
 		uint32_t named = 0;
 		for (auto& format : _serverFormats)
 		{
-			if ((format.formatId() == CF_DIB) || (format.formatId() == CF_DIBV5))
+			if ((format.formatId() == CF_DIB)
+#if defined(WINPR_UTILS_IMAGE_DIBv5)
+			    || (format.formatId() == CF_DIBV5)
+#endif
+			)
 				return format.formatId();
 			if (!named && format.formatName() &&
 			    (mime_is_image(format.formatName()) || mime_is_bmp(format.formatName())))
 				named = format.formatId();
 		}
-		return named ? named : CF_DIB;
+		return named;
 	}
 	if (mime_is_text(mime))
-		return CF_UNICODETEXT;
+		return sdl_clip_format_selection::textFormat(_serverFormats);
 
 	return 0;
 }
@@ -737,15 +762,9 @@ UINT sdlClip::ReceiveServerFormatList(CliprdrClientContext* context,
 		if (format->formatName)
 		{
 			if (strcmp(format->formatName, s_type_HtmlFormat) == 0)
-			{
-				text = TRUE;
 				html = TRUE;
-			}
 			else if (strcmp(format->formatName, s_type_FileGroupDescriptorW) == 0)
-			{
 				file = TRUE;
-				text = TRUE;
-			}
 			else if (mime_is_image(format->formatName) || mime_is_bmp(format->formatName))
 			{
 				/* e.g. GNOME Remote Desktop offers image/png alone for PNG-only sources */
@@ -851,9 +870,11 @@ std::shared_ptr<BYTE> sdlClip::getLocalData(uint32_t formatId, uint32_t& len)
 	const auto offered = localMimeTypes();
 
 	/* The local clipboard still holds what this session received from the server (the
-	 * server asked before our format list reached it). Reading it through SDL would call
-	 * ClipDataCb and ask the server for its own data, so fail the request instead. */
-	if (hasMime(offered, _mime_uuid.c_str()))
+	 * server asked before our format list reached it). Reading it through SDL or the
+	 * native file backend would call ClipDataCb and ask the server for its own data, so
+	 * fail the request instead. ownsClipboard() also detects OLE-owned offers: their
+	 * private MIME type is not visible to SDL. */
+	if (ownsClipboard())
 	{
 		WLog_Print(_log, WLOG_DEBUG, "local clipboard holds server data, not answering request");
 		return {};
@@ -1252,11 +1273,18 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
 		auto cache = clip->_cache_data.find(mime_type);
 		if (cache != clip->_cache_data.end())
 		{
+			clip->_returned_data = cache->second.ptr;
 			*size = cache->second.size;
 			return cache->second.ptr.get();
 		}
 
 		auto formatID = clip->serverIdForMime(mime_type);
+		if (formatID == 0)
+		{
+			WLog_Print(clip->_log, WLOG_DEBUG, "server did not announce a format for mime type %s",
+			           mime_type);
+			return nullptr;
+		}
 
 		/* Can we convert the data from existing formats in the clibpard? */
 		uint32_t fsize = 0;
@@ -1272,6 +1300,7 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
 			auto fcache = clip->_cache_data.find(mime_type);
 			if (fcache != clip->_cache_data.end())
 			{
+				clip->_returned_data = fcache->second.ptr;
 				*size = fcache->second.size;
 				return fcache->second.ptr.get();
 			}
@@ -1347,6 +1376,7 @@ const void* sdlClip::ClipDataCb(void* userdata, const char* mime_type, size_t* s
 			if (mime_is_text(mime_type))
 				len = textLength(data, len);
 			clip->_cache_data.emplace(mime_type, cache_entry{ len, ptr });
+			clip->_returned_data = ptr;
 			*size = len;
 			return ptr.get();
 		}
@@ -1362,6 +1392,7 @@ void sdlClip::ClipCleanCb(void* userdata)
 	ClipboardLockGuard give_me_a_name(clip->_system);
 	std::scoped_lock lock(clip->_lock);
 	ClipboardEmpty(clip->_system);
+	clip->_returned_data.reset();
 }
 
 bool sdlClip::mime_is_file(const std::string& mime)
@@ -1452,24 +1483,6 @@ bool ClipRequest::success() const
 void ClipRequest::setSuccess(bool status)
 {
 	_success = status;
-}
-
-CliprdrFormat::CliprdrFormat(uint32_t formatID, const char* formatName) : _formatID(formatID)
-{
-	if (formatName)
-		_formatName = formatName;
-}
-
-uint32_t CliprdrFormat::formatId() const
-{
-	return _formatID;
-}
-
-const char* CliprdrFormat::formatName() const
-{
-	if (_formatName.empty())
-		return nullptr;
-	return _formatName.c_str();
 }
 
 #if defined(__EMSCRIPTEN__)

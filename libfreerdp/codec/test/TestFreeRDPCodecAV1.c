@@ -1,5 +1,6 @@
 
 #include <stdlib.h>
+#include <string.h>
 
 #include <winpr/environment.h>
 
@@ -132,6 +133,26 @@ static double meanError(uint32_t format, const BYTE* a, const BYTE* b, uint32_t 
 	return sum / (3.0 * width * height);
 }
 
+/* The last decode gave a picture and names the decoder, which the client shows in its statistics */
+WINPR_ATTR_NODISCARD
+static BOOL checkHardwareDecode(FREERDP_AV1_CONTEXT* dec)
+{
+	FREERDP_DECODE_RESULT result = WINPR_C_ARRAY_INIT;
+	if (!freerdp_av1_context_get_last_decode(dec, &result) || !result.backend)
+		return FALSE;
+	const BOOL gpu =
+	    (strcmp(result.backend, "NVDEC") == 0) || (strcmp(result.backend, "VAAPI") == 0);
+	const BOOL hardware =
+	    freerdp_av1_context_get_option(dec, FREERDP_AV1_CONTEXT_OPTION_HARDWARE) == 1;
+	if ((result.status != FREERDP_DECODE_PICTURE) || (gpu != hardware))
+	{
+		(void)fprintf(stderr, "[%s] got status %d backend %s\n", __func__, result.status,
+		              result.backend);
+		return FALSE;
+	}
+	return TRUE;
+}
+
 /* Encodes with the GPU and decodes with the decoder FREERDP_AV1_HWACCEL=decoder selects:
  * nullptr for the default, "0" in software, the way a FreeRDP client without a GPU does, or
  * "nvidia" / "vaapi". A GPU decoder that is not available is skipped. profile 0 is 4:2:0,
@@ -205,6 +226,8 @@ static BOOL testHardware(uint32_t format, uint32_t width, uint32_t height, const
 			goto fail;
 		if (freerdp_av1_decompress(dec, dst, dstsize, out, format, ostride, width, height, &rect,
 		                           1) < 0)
+			goto fail;
+		if (!checkHardwareDecode(dec))
 			goto fail;
 		const double error = meanError(format, src, out, stride, 0, 0, width, height);
 		/* The last column and row keep their colors with odd sizes too */
@@ -316,6 +339,144 @@ fail:
 	freerdp_av1_context_free(enc);
 	freerdp_av1_context_free(dec);
 	free_h264_metablock(&meta);
+	free(src);
+	free(out);
+	return rc;
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL checkLastDecode(FREERDP_AV1_CONTEXT* dec, FREERDP_DECODE_STATUS status)
+{
+	FREERDP_DECODE_RESULT result = WINPR_C_ARRAY_INIT;
+	if (!freerdp_av1_context_get_last_decode(dec, &result))
+		return FALSE;
+#if defined(WITH_DAV1D)
+	const char* backend = "dav1d";
+#else
+	const char* backend = "libaom";
+#endif
+#if defined(WITH_AV1_VIDEOTOOLBOX)
+	/* A Mac with an AV1 decoder in hardware: VideoToolbox takes the stream first */
+	if (result.backend && (strcmp(result.backend, "VideoToolbox") == 0))
+		backend = "VideoToolbox";
+#endif
+	if ((result.status != status) || !result.backend || (strcmp(result.backend, backend) != 0))
+	{
+		(void)fprintf(stderr, "[%s] got status %d backend %s, expected status %d backend %s\n",
+		              __func__, result.status, result.backend, status, backend);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+/* The return value says nothing about pictures, the last decode must: what was decoded, what was
+ * only taken and what was refused. */
+WINPR_ATTR_NODISCARD
+static BOOL testLastDecode(void)
+{
+	BOOL rc = FALSE;
+	const UINT32 format = PIXEL_FORMAT_BGRA32;
+	const UINT32 width = 64;
+	const UINT32 height = 64;
+	void* src = nullptr;
+	void* out = nullptr;
+	RDPGFX_H264_METABLOCK meta = WINPR_C_ARRAY_INIT;
+	RDPGFX_H264_METABLOCK meta2 = WINPR_C_ARRAY_INIT;
+	FREERDP_AV1_CONTEXT* enc = freerdp_av1_context_new(TRUE);
+	FREERDP_AV1_CONTEXT* dec = freerdp_av1_context_new(FALSE);
+	if (!enc || !dec || !freerdp_av1_context_reset(enc, width, height) ||
+	    !freerdp_av1_context_reset(dec, width, height))
+		goto fail;
+
+	FREERDP_DECODE_RESULT none = WINPR_C_ARRAY_INIT;
+	if (!freerdp_av1_context_get_last_decode(dec, &none) || (none.status != FREERDP_DECODE_NONE))
+		goto fail;
+	if (freerdp_av1_context_get_last_decode(dec, nullptr) ||
+	    freerdp_av1_context_get_last_decode(nullptr, &none))
+		goto fail;
+
+	uint32_t stride = 0;
+	uint32_t ostride = 0;
+	src = allocRGB(format, width, height, &stride);
+	out = allocRGB(format, width, height, &ostride);
+	if (!src || !out || (stride != ostride))
+		goto fail;
+
+	const RECTANGLE_16 rect = { .left = 0, .top = 0, .right = width, .bottom = height };
+	uint8_t* dst = nullptr;
+	uint32_t dstsize = 0;
+
+	if (freerdp_av1_compress(enc, src, format, stride, width, height, &rect, &dst, &dstsize,
+	                         &meta) < 0)
+		goto fail;
+	if (!dst || (dstsize < 4))
+		goto fail;
+
+	/* The stream starts with a temporal delimiter and the sequence header, no picture in them.
+	 * dav1d takes that, libaom refuses a temporal unit without a frame. */
+	const size_t headers = 4ull + dst[3];
+	if ((dst[0] != 0x12) || (dst[1] != 0) || (dst[2] != 0x0a) || (dst[3] >= 0x80) ||
+	    (headers >= dstsize))
+		goto fail;
+	const INT32 res = freerdp_av1_decompress(dec, dst, (UINT32)headers, out, format, stride, width,
+	                                         height, &rect, 1);
+#if defined(WITH_DAV1D)
+	FREERDP_DECODE_STATUS headersStatus = FREERDP_DECODE_NO_PICTURE;
+#else
+	FREERDP_DECODE_STATUS headersStatus = FREERDP_DECODE_FAILED;
+#endif
+#if defined(WITH_AV1_VIDEOTOOLBOX)
+	/* VideoToolbox opens its session on the sequence header and shows nothing */
+	FREERDP_DECODE_RESULT first = WINPR_C_ARRAY_INIT;
+	if (!freerdp_av1_context_get_last_decode(dec, &first))
+		goto fail;
+	if (first.backend && (strcmp(first.backend, "VideoToolbox") == 0))
+		headersStatus = FREERDP_DECODE_NO_PICTURE;
+#endif
+	if (((res >= 0) != (headersStatus == FREERDP_DECODE_NO_PICTURE)) ||
+	    !checkLastDecode(dec, headersStatus))
+		goto fail;
+
+	/* cut inside of the frame, the size of its OBU says more: refused */
+	if (freerdp_av1_decompress(dec, dst, dstsize / 2, out, format, stride, width, height, &rect,
+	                           1) >= 0)
+		goto fail;
+	if (!checkLastDecode(dec, FREERDP_DECODE_FAILED))
+		goto fail;
+
+	/* cut right after the first header byte */
+	if (freerdp_av1_decompress(dec, dst, 1, out, format, stride, width, height, &rect, 1) >= 0)
+		goto fail;
+	if (!checkLastDecode(dec, FREERDP_DECODE_FAILED))
+		goto fail;
+
+	/* the whole key frame */
+	if (freerdp_av1_decompress(dec, dst, dstsize, out, format, stride, width, height, &rect, 1) < 0)
+		goto fail;
+	if (!checkLastDecode(dec, FREERDP_DECODE_PICTURE))
+		goto fail;
+
+	/* the next frame is predicted from the first one */
+	if (winpr_RAND(src, 64) < 0)
+		goto fail;
+	if (freerdp_av1_compress(enc, src, format, stride, width, height, &rect, &dst, &dstsize,
+	                         &meta2) < 0)
+		goto fail;
+	if (!dst || (dstsize == 0))
+		goto fail;
+	if (freerdp_av1_decompress(dec, dst, dstsize, out, format, stride, width, height, &rect, 1) < 0)
+		goto fail;
+	if (!checkLastDecode(dec, FREERDP_DECODE_PICTURE))
+		goto fail;
+
+	rc = TRUE;
+fail:
+	if (!rc)
+		(void)fprintf(stderr, "[%s] failed\n", __func__);
+	freerdp_av1_context_free(enc);
+	freerdp_av1_context_free(dec);
+	free_h264_metablock(&meta);
+	free_h264_metablock(&meta2);
 	free(src);
 	free(out);
 	return rc;
@@ -550,6 +711,13 @@ int TestFreeRDPCodecAV1(int argc, char* argv[])
 		return -1;
 
 	if (!testTuning(128, 64))
+		return -1;
+
+	/* The backend it expects is the software one */
+	SetEnvironmentVariableA("FREERDP_AV1_HWACCEL", "0");
+	const BOOL lastDecode = testLastDecode();
+	SetEnvironmentVariableA("FREERDP_AV1_HWACCEL", nullptr);
+	if (!lastDecode)
 		return -1;
 
 	return 0;

@@ -33,11 +33,14 @@
 #include "prim_internal.h"
 #include "prim_YUV.h"
 
-static inline pstatus_t general_LumaToYUV444(const BYTE* WINPR_RESTRICT pSrcRaw[3],
-                                             const UINT32 srcStep[3],
-                                             BYTE* WINPR_RESTRICT pDstRaw[3],
-                                             const UINT32 dstStep[3],
-                                             const RECTANGLE_16* WINPR_RESTRICT roi)
+/* The AVC444 combine reads the chroma of a decoded 4:2:0 frame either from two
+ * planes (YUV420, cs == 1) or from one interleaved plane (NV12, cs == 2). The
+ * caller passes pSrcRaw[2] == pSrcRaw[1] + 1 for NV12, so chroma sample x of
+ * either plane is at [x * cs] and the two layouts share one implementation. */
+static inline pstatus_t
+general_LumaToYUV444(const BYTE* WINPR_RESTRICT pSrcRaw[3], const UINT32 srcStep[3],
+                     BYTE* WINPR_RESTRICT pDstRaw[3], const UINT32 dstStep[3],
+                     const RECTANGLE_16* WINPR_RESTRICT roi, const size_t cs)
 {
 	const UINT32 nWidth = roi->right - roi->left;
 	const UINT32 nHeight = roi->bottom - roi->top;
@@ -48,8 +51,8 @@ static inline pstatus_t general_LumaToYUV444(const BYTE* WINPR_RESTRICT pSrcRaw[
 	const UINT32 oddX = 1;
 	const UINT32 evenX = 0;
 	const BYTE* pSrc[3] = { pSrcRaw[0] + 1ULL * roi->top * srcStep[0] + roi->left,
-		                    pSrcRaw[1] + 1ULL * roi->top / 2 * srcStep[1] + roi->left / 2,
-		                    pSrcRaw[2] + 1ULL * roi->top / 2 * srcStep[2] + roi->left / 2 };
+		                    pSrcRaw[1] + 1ULL * roi->top / 2 * srcStep[1] + roi->left / 2 * cs,
+		                    pSrcRaw[2] + 1ULL * roi->top / 2 * srcStep[2] + roi->left / 2 * cs };
 	BYTE* pDst[3] = { pDstRaw[0] + 1ULL * roi->top * dstStep[0] + roi->left,
 		              pDstRaw[1] + 1ULL * roi->top * dstStep[1] + roi->left,
 		              pDstRaw[2] + 1ULL * roi->top * dstStep[2] + roi->left };
@@ -80,75 +83,44 @@ static inline pstatus_t general_LumaToYUV444(const BYTE* WINPR_RESTRICT pSrcRaw[
 		{
 			const UINT32 val2x = 2UL * x + evenX;
 			const UINT32 val2x1 = val2x + oddX;
-			pU[val2x] = Um[x];
-			pV[val2x] = Vm[x];
-			pU[val2x1] = Um[x];
-			pV[val2x1] = Vm[x];
-			pU1[val2x] = Um[x];
-			pV1[val2x] = Vm[x];
-			pU1[val2x1] = Um[x];
-			pV1[val2x1] = Vm[x];
+			const BYTE u = Um[x * cs];
+			const BYTE v = Vm[x * cs];
+			pU[val2x] = u;
+			pV[val2x] = v;
+			pU[val2x1] = u;
+			pV[val2x1] = v;
+			pU1[val2x] = u;
+			pV1[val2x] = v;
+			pU1[val2x1] = u;
+			pV1[val2x1] = v;
 		}
 	}
 
 	return PRIMITIVES_SUCCESS;
 }
 
-static inline pstatus_t general_ChromaV1ToYUV444(const BYTE* WINPR_RESTRICT pSrcRaw[3],
-                                                 const UINT32 srcStep[3],
-                                                 BYTE* WINPR_RESTRICT pDstRaw[3],
-                                                 const UINT32 dstStep[3],
-                                                 const RECTANGLE_16* WINPR_RESTRICT roi)
+static inline pstatus_t
+general_ChromaV1ToYUV444(const BYTE* WINPR_RESTRICT pSrcRaw[3], const UINT32 srcStep[3],
+                         BYTE* WINPR_RESTRICT pDstRaw[3], const UINT32 dstStep[3],
+                         const RECTANGLE_16* WINPR_RESTRICT roi, const size_t cs)
 {
-	const UINT32 mod = 16;
-	UINT32 uY = 0;
-	UINT32 vY = 0;
 	const UINT32 nWidth = roi->right - roi->left;
 	const UINT32 nHeight = roi->bottom - roi->top;
 	const UINT32 halfWidth = (nWidth) / 2;
 	const UINT32 halfHeight = (nHeight) / 2;
-	const UINT32 oddY = 1;
 	const UINT32 evenY = 0;
 	const UINT32 oddX = 1;
-	/* The auxiliary frame is aligned to multiples of 16x16.
-	 * We need the padded height for B4 and B5 conversion. */
-	const UINT32 padHeight = nHeight + 16 - nHeight % 16;
 	const BYTE* pSrc[3] = { pSrcRaw[0] + 1ULL * roi->top * srcStep[0] + roi->left,
-		                    pSrcRaw[1] + 1ULL * roi->top / 2 * srcStep[1] + roi->left / 2,
-		                    pSrcRaw[2] + 1ULL * roi->top / 2 * srcStep[2] + roi->left / 2 };
+		                    pSrcRaw[1] + 1ULL * roi->top / 2 * srcStep[1] + roi->left / 2 * cs,
+		                    pSrcRaw[2] + 1ULL * roi->top / 2 * srcStep[2] + roi->left / 2 * cs };
 	BYTE* pDst[3] = { pDstRaw[0] + 1ULL * roi->top * dstStep[0] + roi->left,
 		              pDstRaw[1] + 1ULL * roi->top * dstStep[1] + roi->left,
 		              pDstRaw[2] + 1ULL * roi->top * dstStep[2] + roi->left };
 
 	/* The second half of U and V is a bit more tricky... */
 	/* B4 and B5 */
-	for (size_t y = 0; y < padHeight; y++)
-	{
-		const BYTE* Ya = pSrc[0] + y * srcStep[0];
-		BYTE* pX = nullptr;
-
-		if ((y) % mod < (mod + 1) / 2)
-		{
-			const size_t pos = (2 * uY++ + oddY);
-
-			if (pos >= nHeight)
-				continue;
-
-			pX = pDst[1] + dstStep[1] * pos;
-		}
-		else
-		{
-			const size_t pos = (2 * vY++ + oddY);
-
-			if (pos >= nHeight)
-				continue;
-
-			pX = pDst[2] + dstStep[2] * pos;
-		}
-
-		if (y < nHeight)
-			memcpy(pX, Ya, nWidth);
-	}
+	prim_ChromaV1ToYUV444_B4B5(pSrcRaw[0], srcStep[0], pDstRaw[1], dstStep[1], pDstRaw[2],
+	                           dstStep[2], roi);
 
 	/* B6 and B7 */
 	for (UINT32 y = 0; y < halfHeight; y++)
@@ -162,20 +134,19 @@ static inline pstatus_t general_ChromaV1ToYUV444(const BYTE* WINPR_RESTRICT pSrc
 		for (UINT32 x = 0; x < halfWidth; x++)
 		{
 			const UINT32 val2x1 = (x * 2 + oddX);
-			pU[val2x1] = Ua[x];
-			pV[val2x1] = Va[x];
+			pU[val2x1] = Ua[x * cs];
+			pV[val2x1] = Va[x * cs];
 		}
 	}
 
 	return PRIMITIVES_SUCCESS;
 }
 
-static inline pstatus_t general_ChromaV2ToYUV444(const BYTE* WINPR_RESTRICT pSrc[3],
-                                                 const UINT32 srcStep[3], UINT32 nTotalWidth,
-                                                 WINPR_ATTR_UNUSED UINT32 nTotalHeight,
-                                                 BYTE* WINPR_RESTRICT pDst[3],
-                                                 const UINT32 dstStep[3],
-                                                 const RECTANGLE_16* WINPR_RESTRICT roi)
+static inline pstatus_t
+general_ChromaV2ToYUV444(const BYTE* WINPR_RESTRICT pSrc[3], const UINT32 srcStep[3],
+                         UINT32 nTotalWidth, WINPR_ATTR_UNUSED UINT32 nTotalHeight,
+                         BYTE* WINPR_RESTRICT pDst[3], const UINT32 dstStep[3],
+                         const RECTANGLE_16* WINPR_RESTRICT roi, const size_t cs)
 {
 	const UINT32 nWidth = roi->right - roi->left;
 	const UINT32 nHeight = roi->bottom - roi->top;
@@ -203,19 +174,19 @@ static inline pstatus_t general_ChromaV2ToYUV444(const BYTE* WINPR_RESTRICT pSrc
 	/* B6 - B9 */
 	for (size_t y = 0; y < halfHeight; y++)
 	{
-		const BYTE* pUaU = pSrc[1] + srcStep[1] * (y + roi->top / 2) + roi->left / 4;
-		const BYTE* pUaV = pUaU + nTotalWidth / 4;
-		const BYTE* pVaU = pSrc[2] + srcStep[2] * (y + roi->top / 2) + roi->left / 4;
-		const BYTE* pVaV = pVaU + nTotalWidth / 4;
+		const BYTE* pUaU = pSrc[1] + srcStep[1] * (y + roi->top / 2) + roi->left / 4 * cs;
+		const BYTE* pUaV = pUaU + nTotalWidth / 4 * cs;
+		const BYTE* pVaU = pSrc[2] + srcStep[2] * (y + roi->top / 2) + roi->left / 4 * cs;
+		const BYTE* pVaV = pVaU + nTotalWidth / 4 * cs;
 		BYTE* pU = pDst[1] + 1ULL * dstStep[1] * (2ULL * y + 1 + roi->top) + roi->left;
 		BYTE* pV = pDst[2] + 1ULL * dstStep[2] * (2ULL * y + 1 + roi->top) + roi->left;
 
 		for (size_t x = 0; x < quaterWidth; x++)
 		{
-			pU[4 * x + 0] = *pUaU++;
-			pV[4 * x + 0] = *pUaV++;
-			pU[4 * x + 2] = *pVaU++;
-			pV[4 * x + 2] = *pVaV++;
+			pU[4 * x + 0] = pUaU[x * cs];
+			pV[4 * x + 0] = pUaV[x * cs];
+			pU[4 * x + 2] = pVaU[x * cs];
+			pV[4 * x + 2] = pVaV[x * cs];
 		}
 	}
 
@@ -241,13 +212,48 @@ static pstatus_t general_YUV420CombineToYUV444(avc444_frame_type type,
 	switch (type)
 	{
 		case AVC444_LUMA:
-			return general_LumaToYUV444(pSrc, srcStep, pDst, dstStep, roi);
+			return general_LumaToYUV444(pSrc, srcStep, pDst, dstStep, roi, 1);
 
 		case AVC444_CHROMAv1:
-			return general_ChromaV1ToYUV444(pSrc, srcStep, pDst, dstStep, roi);
+			return general_ChromaV1ToYUV444(pSrc, srcStep, pDst, dstStep, roi, 1);
 
 		case AVC444_CHROMAv2:
-			return general_ChromaV2ToYUV444(pSrc, srcStep, nWidth, nHeight, pDst, dstStep, roi);
+			return general_ChromaV2ToYUV444(pSrc, srcStep, nWidth, nHeight, pDst, dstStep, roi, 1);
+
+		default:
+			return -1;
+	}
+}
+
+static pstatus_t general_NV12CombineToYUV444(avc444_frame_type type,
+                                             const BYTE* WINPR_RESTRICT pSrcNV12[2],
+                                             const UINT32 srcStepNV12[2], UINT32 nWidth,
+                                             UINT32 nHeight, BYTE* WINPR_RESTRICT pDst[3],
+                                             const UINT32 dstStep[3],
+                                             const RECTANGLE_16* WINPR_RESTRICT roi)
+{
+	if (!pSrcNV12 || !pSrcNV12[0] || !pSrcNV12[1])
+		return -1;
+
+	if (!pDst || !pDst[0] || !pDst[1] || !pDst[2])
+		return -1;
+
+	if (!roi)
+		return -1;
+
+	const BYTE* pSrc[3] = { pSrcNV12[0], pSrcNV12[1], pSrcNV12[1] + 1 };
+	const UINT32 srcStep[3] = { srcStepNV12[0], srcStepNV12[1], srcStepNV12[1] };
+
+	switch (type)
+	{
+		case AVC444_LUMA:
+			return general_LumaToYUV444(pSrc, srcStep, pDst, dstStep, roi, 2);
+
+		case AVC444_CHROMAv1:
+			return general_ChromaV1ToYUV444(pSrc, srcStep, pDst, dstStep, roi, 2);
+
+		case AVC444_CHROMAv2:
+			return general_ChromaV2ToYUV444(pSrc, srcStep, nWidth, nHeight, pDst, dstStep, roi, 2);
 
 		default:
 			return -1;
@@ -605,20 +611,20 @@ static pstatus_t general_I444ToRGB_8u(const BYTE* WINPR_RESTRICT pSrc[3], const 
  * | G | = ( | 256   -48   -120 | | U - 128 | ) >> 8
  * | B |   ( | 256   475      0 | | V - 128 | )
  */
-static void general_YUV420ToRGB_8u_P3AC4R_double_line(BYTE* WINPR_RESTRICT pEven,
-                                                      BYTE* WINPR_RESTRICT pOdd, UINT32 DstFormat,
-                                                      const BYTE* WINPR_RESTRICT pYeven,
-                                                      const BYTE* WINPR_RESTRICT pYodd,
-                                                      const BYTE* WINPR_RESTRICT pU,
-                                                      const BYTE* WINPR_RESTRICT pV, UINT32 width,
-                                                      fkt_writePixel writePixel, UINT32 formatSize)
+/* cs is the distance between two chroma samples of one plane: 1 for YUV420,
+ * 2 for NV12 (where pV == pU + 1). */
+static inline void general_YUV420ToRGB_8u_P3AC4R_double_line(
+    BYTE* WINPR_RESTRICT pEven, BYTE* WINPR_RESTRICT pOdd, UINT32 DstFormat,
+    const BYTE* WINPR_RESTRICT pYeven, const BYTE* WINPR_RESTRICT pYodd,
+    const BYTE* WINPR_RESTRICT pU, const BYTE* WINPR_RESTRICT pV, UINT32 width,
+    fkt_writePixel writePixel, UINT32 formatSize, const size_t cs)
 {
 
 	UINT32 x = 0;
 	for (; x < width / 2; x++)
 	{
-		const BYTE U = pU[x];
-		const BYTE V = pV[x];
+		const BYTE U = pU[x * cs];
+		const BYTE V = pV[x * cs];
 		const BYTE eY0 = pYeven[2ULL * x + 0];
 		const BYTE eY1 = pYeven[2ULL * x + 1];
 		writeYUVPixel(&pEven[2ULL * x * formatSize], DstFormat, eY0, U, V, writePixel);
@@ -632,8 +638,8 @@ static void general_YUV420ToRGB_8u_P3AC4R_double_line(BYTE* WINPR_RESTRICT pEven
 
 	for (; x < (width + 1) / 2; x++)
 	{
-		const BYTE U = pU[x];
-		const BYTE V = pV[x];
+		const BYTE U = pU[x * cs];
+		const BYTE V = pV[x * cs];
 		const BYTE eY0 = pYeven[2ULL * x + 0];
 		writeYUVPixel(&pEven[2ULL * x * formatSize], DstFormat, eY0, U, V, writePixel);
 
@@ -642,18 +648,17 @@ static void general_YUV420ToRGB_8u_P3AC4R_double_line(BYTE* WINPR_RESTRICT pEven
 	}
 }
 
-static void general_YUV420ToRGB_8u_P3AC4R_single_line(BYTE* WINPR_RESTRICT pEven, UINT32 DstFormat,
-                                                      const BYTE* WINPR_RESTRICT pYeven,
-                                                      const BYTE* WINPR_RESTRICT pU,
-                                                      const BYTE* WINPR_RESTRICT pV, UINT32 width,
-                                                      fkt_writePixel writePixel, UINT32 formatSize)
+static inline void general_YUV420ToRGB_8u_P3AC4R_single_line(
+    BYTE* WINPR_RESTRICT pEven, UINT32 DstFormat, const BYTE* WINPR_RESTRICT pYeven,
+    const BYTE* WINPR_RESTRICT pU, const BYTE* WINPR_RESTRICT pV, UINT32 width,
+    fkt_writePixel writePixel, UINT32 formatSize, const size_t cs)
 {
 
 	UINT32 x = 0;
 	for (; x < width / 2; x++)
 	{
-		const BYTE U = pU[x];
-		const BYTE V = pV[x];
+		const BYTE U = pU[x * cs];
+		const BYTE V = pV[x * cs];
 		const BYTE eY0 = pYeven[2ULL * x + 0];
 		const BYTE eY1 = pYeven[2ULL * x + 1];
 		writeYUVPixel(&pEven[2ULL * x * formatSize], DstFormat, eY0, U, V, writePixel);
@@ -662,17 +667,18 @@ static void general_YUV420ToRGB_8u_P3AC4R_single_line(BYTE* WINPR_RESTRICT pEven
 
 	for (; x < (width + 1) / 2; x++)
 	{
-		const BYTE U = pU[x];
-		const BYTE V = pV[x];
+		const BYTE U = pU[x * cs];
+		const BYTE V = pV[x * cs];
 		const BYTE eY0 = pYeven[2ULL * x + 0];
 		writeYUVPixel(&pEven[2ULL * x * formatSize], DstFormat, eY0, U, V, writePixel);
 	}
 }
 
-static pstatus_t general_YUV420ToRGB_8u_P3AC4R(const BYTE* WINPR_RESTRICT pSrc[3],
+static inline pstatus_t general_YUV420ToRGB_cs(const BYTE* WINPR_RESTRICT pSrc[3],
                                                const UINT32 srcStep[3], BYTE* WINPR_RESTRICT pDst,
                                                UINT32 dstStep, UINT32 DstFormat,
-                                               const prim_size_t* WINPR_RESTRICT roi)
+                                               const prim_size_t* WINPR_RESTRICT roi,
+                                               const size_t cs)
 {
 	WINPR_ASSERT(roi);
 	const DWORD formatSize = FreeRDPGetBytesPerPixel(DstFormat);
@@ -690,7 +696,7 @@ static pstatus_t general_YUV420ToRGB_8u_P3AC4R(const BYTE* WINPR_RESTRICT pSrc[3
 		BYTE* pRGBeven = &pDst[2ULL * y * dstStep];
 		BYTE* pRGBodd = &pDst[(2ULL * y + 1) * dstStep];
 		general_YUV420ToRGB_8u_P3AC4R_double_line(pRGBeven, pRGBodd, DstFormat, pYe, pYo, pU, pV,
-		                                          nWidth, writePixel, formatSize);
+		                                          nWidth, writePixel, formatSize, cs);
 	}
 
 	// Last row (if odd)
@@ -702,10 +708,28 @@ static pstatus_t general_YUV420ToRGB_8u_P3AC4R(const BYTE* WINPR_RESTRICT pSrc[3
 		BYTE* pEven = &pDst[2ULL * y * dstStep];
 
 		general_YUV420ToRGB_8u_P3AC4R_single_line(pEven, DstFormat, pY, pU, pV, nWidth, writePixel,
-		                                          formatSize);
+		                                          formatSize, cs);
 	}
 
 	return PRIMITIVES_SUCCESS;
+}
+
+static pstatus_t general_YUV420ToRGB_8u_P3AC4R(const BYTE* WINPR_RESTRICT pSrc[3],
+                                               const UINT32 srcStep[3], BYTE* WINPR_RESTRICT pDst,
+                                               UINT32 dstStep, UINT32 DstFormat,
+                                               const prim_size_t* WINPR_RESTRICT roi)
+{
+	return general_YUV420ToRGB_cs(pSrc, srcStep, pDst, dstStep, DstFormat, roi, 1);
+}
+
+static pstatus_t general_NV12ToRGB_8u_P2AC4R(const BYTE* WINPR_RESTRICT pSrc[2],
+                                             const UINT32 srcStep[2], BYTE* WINPR_RESTRICT pDst,
+                                             UINT32 dstStep, UINT32 DstFormat,
+                                             const prim_size_t* WINPR_RESTRICT roi)
+{
+	const BYTE* pPlanes[3] = { pSrc[0], pSrc[1], pSrc[1] + 1 };
+	const UINT32 steps[3] = { srcStep[0], srcStep[1], srcStep[1] };
+	return general_YUV420ToRGB_cs(pPlanes, steps, pDst, dstStep, DstFormat, roi, 2);
 }
 
 static inline void BGRX_fillYUV(size_t offset, const BYTE* WINPR_RESTRICT pRGB[2],
@@ -1131,9 +1155,12 @@ static inline pstatus_t general_RGBToYUV420_BGRX(const BYTE* WINPR_RESTRICT pSrc
 				ydst[y4] = RGB2Y(R, G, B);
 			}
 
-			Ba >>= 2;
-			Ga >>= 2;
-			Ra >>= 2;
+			/* the average of the pixels the block has: one column at an odd right edge, one row
+			 * at an odd bottom edge */
+			const INT32 n = (x < max_x) ? 4 : 2;
+			Ra /= n;
+			Ga /= n;
+			Ba /= n;
 			*udst++ = RGB2U(Ra, Ga, Ba);
 			*vdst++ = RGB2V(Ra, Ga, Ba);
 			ydst += 2;
@@ -1171,9 +1198,12 @@ static inline pstatus_t general_RGBToYUV420_BGRX(const BYTE* WINPR_RESTRICT pSrc
 				ydst[y2] = RGB2Y(R, G, B);
 			}
 
-			Ba >>= 2;
-			Ga >>= 2;
-			Ra >>= 2;
+			/* the average of the pixels the block has: one column at an odd right edge, one row
+			 * at an odd bottom edge */
+			const INT32 n = (x < max_x) ? 2 : 1;
+			Ra /= n;
+			Ga /= n;
+			Ba /= n;
 			*udst++ = RGB2U(Ra, Ga, Ba);
 			*vdst++ = RGB2V(Ra, Ga, Ba);
 			ydst += 2;
@@ -1253,9 +1283,12 @@ static inline pstatus_t general_RGBToYUV420_RGBX(const BYTE* WINPR_RESTRICT pSrc
 				ydst[y4] = RGB2Y(R, G, B);
 			}
 
-			Ba >>= 2;
-			Ga >>= 2;
-			Ra >>= 2;
+			/* the average of the pixels the block has: one column at an odd right edge, one row
+			 * at an odd bottom edge */
+			const INT32 n = (x < max_x) ? 4 : 2;
+			Ra /= n;
+			Ga /= n;
+			Ba /= n;
 			*udst++ = RGB2U(Ra, Ga, Ba);
 			*vdst++ = RGB2V(Ra, Ga, Ba);
 			ydst += 2;
@@ -1293,9 +1326,12 @@ static inline pstatus_t general_RGBToYUV420_RGBX(const BYTE* WINPR_RESTRICT pSrc
 				ydst[y2] = RGB2Y(R, G, B);
 			}
 
-			Ba >>= 2;
-			Ga >>= 2;
-			Ra >>= 2;
+			/* the average of the pixels the block has: one column at an odd right edge, one row
+			 * at an odd bottom edge */
+			const INT32 n = (x < max_x) ? 2 : 1;
+			Ra /= n;
+			Ga /= n;
+			Ba /= n;
 			*udst++ = RGB2U(Ra, Ga, Ba);
 			*vdst++ = RGB2V(Ra, Ga, Ba);
 			ydst += 2;
@@ -1377,9 +1413,12 @@ static inline pstatus_t general_RGBToYUV420_ANY(const BYTE* WINPR_RESTRICT pSrc,
 				ydst[y4] = RGB2Y(R, G, B);
 			}
 
-			Ra >>= 2;
-			Ga >>= 2;
-			Ba >>= 2;
+			/* the average of the pixels the block has: one column at an odd right edge, one row
+			 * at an odd bottom edge */
+			const INT32 n = (x < max_x) ? 4 : 2;
+			Ra /= n;
+			Ga /= n;
+			Ba /= n;
 			*udst++ = RGB2U(Ra, Ga, Ba);
 			*vdst++ = RGB2V(Ra, Ga, Ba);
 			ydst += 2;
@@ -1418,9 +1457,12 @@ static inline pstatus_t general_RGBToYUV420_ANY(const BYTE* WINPR_RESTRICT pSrc,
 				ydst[y2] = RGB2Y(R, G, B);
 			}
 
-			Ra >>= 2;
-			Ga >>= 2;
-			Ba >>= 2;
+			/* the average of the pixels the block has: one column at an odd right edge, one row
+			 * at an odd bottom edge */
+			const INT32 n = (x < max_x) ? 2 : 1;
+			Ra /= n;
+			Ga /= n;
+			Ba /= n;
 			*udst++ = RGB2U(Ra, Ga, Ba);
 			*vdst++ = RGB2V(Ra, Ga, Ba);
 			ydst += 2;
@@ -2489,6 +2531,8 @@ void primitives_init_YUV(primitives_t* WINPR_RESTRICT prims)
 	prims->RGBToI444_8u = general_RGBToI444_8u;
 	prims->I444ToRGB_8u = general_I444ToRGB_8u;
 	prims->YUV420CombineToYUV444 = general_YUV420CombineToYUV444;
+	prims->NV12ToRGB_8u_P2AC4R = general_NV12ToRGB_8u_P2AC4R;
+	prims->NV12CombineToYUV444 = general_NV12CombineToYUV444;
 	prims->YUV444SplitToYUV420 = general_YUV444SplitToYUV420;
 	prims->RGBToAVC444YUV = general_RGBToAVC444YUV;
 	prims->RGBToAVC444YUVv2 = general_RGBToAVC444YUVv2;

@@ -198,6 +198,7 @@ static int shadow_encoder_init_nsc(rdpShadowEncoder* encoder)
 	return 1;
 fail:
 	nsc_context_free(encoder->nsc);
+	encoder->nsc = nullptr;
 	return -1;
 }
 
@@ -230,6 +231,7 @@ static int shadow_encoder_init_planar(rdpShadowEncoder* encoder)
 	return 1;
 fail:
 	freerdp_bitmap_planar_context_free(encoder->planar);
+	encoder->planar = nullptr;
 	return -1;
 }
 
@@ -249,6 +251,7 @@ static int shadow_encoder_init_interleaved(rdpShadowEncoder* encoder)
 	return 1;
 fail:
 	bitmap_interleaved_context_free(encoder->interleaved);
+	encoder->interleaved = nullptr;
 	return -1;
 }
 
@@ -283,6 +286,7 @@ static int shadow_encoder_init_h264(rdpShadowEncoder* encoder)
 	return 1;
 fail:
 	h264_context_free(encoder->h264);
+	encoder->h264 = nullptr;
 	return -1;
 }
 
@@ -376,6 +380,11 @@ static int shadow_encoder_init_hevc(rdpShadowEncoder* encoder, UINT32 codecs)
 	if (!encoder->hevc)
 		goto fail;
 
+	/* the stream's chroma format follows the codec the frames are sent as: HEVC420 or HEVC444 */
+	if (!freerdp_hevc_context_set_option(encoder->hevc, FREERDP_HEVC_CONTEXT_OPTION_PROFILE,
+	                                     ((codecs & FREERDP_CODEC_HEVC_I444) != 0) ? 1 : 0))
+		goto fail;
+
 	if (!freerdp_hevc_context_reset(encoder->hevc, encoder->width, encoder->height))
 		goto fail;
 
@@ -413,6 +422,7 @@ static int shadow_encoder_init_progressive(rdpShadowEncoder* encoder)
 	return 1;
 fail:
 	progressive_context_free(encoder->progressive);
+	encoder->progressive = nullptr;
 	return -1;
 }
 
@@ -521,6 +531,19 @@ static int shadow_encoder_uninit_av2(rdpShadowEncoder* encoder)
 }
 #endif
 
+#if defined(WITH_GFX_AZURE)
+static int shadow_encoder_uninit_hevc(rdpShadowEncoder* encoder)
+{
+	WINPR_ASSERT(encoder);
+
+	freerdp_hevc_context_free(encoder->hevc);
+	encoder->hevc = nullptr;
+
+	encoder->codecs &= (UINT32) ~(FREERDP_CODEC_HEVC_I420 | FREERDP_CODEC_HEVC_I444);
+	return 1;
+}
+#endif
+
 static int shadow_encoder_uninit_progressive(rdpShadowEncoder* encoder)
 {
 	WINPR_ASSERT(encoder);
@@ -557,6 +580,10 @@ static int shadow_encoder_uninit(rdpShadowEncoder* encoder)
 #endif
 #if defined(WITH_GFX_AV2)
 	shadow_encoder_uninit_av2(encoder);
+#endif
+
+#if defined(WITH_GFX_AZURE)
+	shadow_encoder_uninit_hevc(encoder);
 #endif
 
 	shadow_encoder_uninit_progressive(encoder);
@@ -598,7 +625,7 @@ int shadow_encoder_reset(rdpShadowEncoder* encoder)
 		return -1;
 
 	encoder->fps = 16;
-	encoder->maxFps = 32;
+	encoder->maxFps = encoder->server->maxFrameRate;
 	encoder->frameId = 0;
 	encoder->lastAckframeId = 0;
 	encoder->lastAckTick = GetTickCount64();
@@ -725,7 +752,7 @@ rdpShadowEncoder* shadow_encoder_new(rdpShadowClient* client)
 	encoder->client = client;
 	encoder->server = server;
 	encoder->fps = 16;
-	encoder->maxFps = 32;
+	encoder->maxFps = encoder->server->maxFrameRate;
 	encoder->lastAckTick = GetTickCount64();
 	{
 		/* like xrdp's XRDP_GFX_FRAMES_IN_FLIGHT; 0 turns the limit off */

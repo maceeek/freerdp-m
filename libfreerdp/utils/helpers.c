@@ -320,7 +320,10 @@ BOOL freerdp_path_contains_dotdot(const WCHAR* path, size_t path_length)
 	if (path_length < 2)
 		return FALSE;
 
-	size_t tstlen = path_length;
+	/* The path ends at the first '\0' (if any). Determine its length once, do not
+	 * scan the remaining path again for every '.' found. */
+	const size_t slen = _wcsnlen(path, path_length);
+	size_t tstlen = slen;
 	const WCHAR* tst = path;
 	do
 	{
@@ -328,7 +331,7 @@ BOOL freerdp_path_contains_dotdot(const WCHAR* path, size_t path_length)
 		if (!tst)
 			return FALSE;
 		const size_t diff = WINPR_ASSERTING_INT_CAST(size_t, tst - path);
-		tstlen = _wcsnlen(tst, path_length - diff);
+		tstlen = slen - diff;
 		if (tstlen < 2)
 			return FALSE;
 		if (tst[1] != dot)
@@ -341,7 +344,7 @@ BOOL freerdp_path_contains_dotdot(const WCHAR* path, size_t path_length)
 		/* Filter .. sequences in file or directory names */
 		if ((tst == path) || (*(tst - 1) == slash) || (*(tst - 1) == backslash))
 		{
-			if (tst + 2 < path + path_length)
+			if (tst + 2 < path + slen)
 			{
 				if ((tst[2] == slash) || (tst[2] == backslash) || (tst[2] == zero))
 					return TRUE;
@@ -351,14 +354,14 @@ BOOL freerdp_path_contains_dotdot(const WCHAR* path, size_t path_length)
 				const WCHAR dollar = winpr_wchar_ToLE('$');
 
 				// Windows strips space and dot from end of path
-				if (tst + 3 >= path + path_length)
+				if (tst + 3 >= path + slen)
 				{
 					if ((tst[2] == space) || (tst[2] == dot))
 						return TRUE;
 				}
 
 				// Windows strips alternate file stream syntax ::$ID from path
-				if (tst + 5 < path + path_length)
+				if (tst + 5 < path + slen)
 				{
 					if ((tst[2] == colon) && (tst[3] == colon) && (tst[4] == dollar))
 						return TRUE;
@@ -369,6 +372,7 @@ BOOL freerdp_path_contains_dotdot(const WCHAR* path, size_t path_length)
 				return TRUE;
 		}
 		tst += 2;
+		tstlen -= 2;
 	} while (TRUE);
 
 	return FALSE;
