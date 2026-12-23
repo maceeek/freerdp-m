@@ -23,6 +23,7 @@ small to make merging easy:
 | `libfreerdp/codec/av1.c`, `include/freerdp/codec/av1.h` | Use the GPU when possible, additional options |
 | `libfreerdp/gdi/gfx.c` | Nothing is drawn when the decoder has no new picture |
 | `server/shadow/shadow_client.c` | AV1 is only confirmed with an encoder |
+| `channels/rdpgfx/server/rdpgfx_main.c` | Only a comment |
 | `winpr/libwinpr/utils/wlog/ConsoleAppender.c` | INFO messages are written at once |
 | `cmake/ConfigOptions.cmake`, `libfreerdp/codec/CMakeLists.txt` | Build options `WITH_AV1_HWACCEL` and `WITH_AV1_VAAPI` |
 | `libfreerdp/codec/test/`, `winpr/libwinpr/utils/test/` | Tests of the above |
