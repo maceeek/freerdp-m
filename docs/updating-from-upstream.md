@@ -32,6 +32,3 @@ small to make merging easy:
 
 The fork adds these files to `docs/`: `installation.md`, `av1-gpu.md`,
 `av1-api.md` and `updating-from-upstream.md`. The others come from FreeRDP.
-
-`client/SDL/SDL3/sdl_utils.cpp` has a fix from the master branch of FreeRDP that
-is not in 3.34.1.

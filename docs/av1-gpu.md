@@ -20,7 +20,7 @@ its code is not changed.
 - The server only confirms `RDPGFX_CAPVERSION_FRDP_1` when the client advertised
   it *and* an AV1 encoder could be created. Otherwise it confirms a standard
   capability set and encodes H.264, also for FreeRDP-M clients. The shadow server
-  of FreeRDP 3.34.1 confirms AV1 without an encoder, that is fixed here.
+  of FreeRDP 3.35.0 confirms AV1 without an encoder, that is fixed here.
 - Clients that do not advertise AV1 (mstsc, Remmina and KRDC with the FreeRDP of
   other distributions) get H.264.
 - The colour conversion is the one of the other AV1 implementations in FreeRDP
